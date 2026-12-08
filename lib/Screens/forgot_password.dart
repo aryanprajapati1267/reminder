@@ -56,24 +56,6 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
       _emailError = null;
     });
 
-    // Check if email is registered locally or in Apps Script
-    final isRegistered = await PrefService.isEmailRegistered(email);
-    final allUsers = await PrefService.getRegisteredUsers();
-
-    // If there are registered users and email isn't in them, also check Apps Script or session
-    if (allUsers.isNotEmpty && !isRegistered) {
-      final currentEmail = await PrefService.getUserEmail();
-      if (currentEmail != null && currentEmail.trim().toLowerCase() != email.toLowerCase()) {
-        if (mounted) {
-          setState(() {
-            _isLoading = false;
-            _emailError = 'This email is not registered with any account.';
-          });
-        }
-        return;
-      }
-    }
-
     final result = await PrefService.sendResetOtpApi(email);
 
     if (!mounted) return;
@@ -97,7 +79,8 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
       );
     } else {
       setState(() {
-        _emailError = result['message'] as String? ?? 'This email is not registered with any account.';
+        _emailError = result['message'] as String? ??
+            'Could not send password reset verification code.';
       });
     }
   }
@@ -165,23 +148,27 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
     if (!mounted) return;
 
     if (verifyResult['success'] != true) {
+      final otpMsg = (verifyResult['message'] as String?) ?? 'Invalid or expired OTP';
       setState(() {
         _isLoading = false;
-        _otpError = 'Invalid or expired OTP';
+        _otpError = otpMsg;
       });
       ScaffoldMessenger.of(context).hideCurrentSnackBar();
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: const Text('Invalid or expired OTP'),
+          content: Text(otpMsg),
           backgroundColor: context.colors.danger,
         ),
       );
       return;
     }
 
+    final resetToken = verifyResult['resetToken']?.toString();
     final result = await PrefService.resetPassword(
       email: email,
       newPassword: newPass,
+      otp: otp,
+      resetToken: resetToken,
     );
 
     if (!mounted) return;

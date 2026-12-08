@@ -56,6 +56,8 @@ void main() async {
   final launchStopwatch = Stopwatch()..start();
   WidgetsFlutterBinding.ensureInitialized();
   await SharedPrefUtil.init();
+  // Delete any plaintext passwords stored by previous app versions
+  await PrefService.purgeStoredPasswords();
 
   // Load saved theme mode before runApp to eliminate any wrong-theme flash
   final isDark = await PrefService.getDarkModeEnabled();

@@ -340,6 +340,7 @@ class NotificationService {
   static void reset() {
     _localNotifications = FlutterLocalNotificationsPlugin();
     _isInitialized = false;
+    _testNow = null;
   }
 
   /// Ensure timezone database is initialized before any tz calculations.
@@ -536,11 +537,50 @@ class NotificationService {
     return getBaseNotificationId(reminderId) * 10 + (daySlot % 10);
   }
 
-  /// Calculates the next TZDateTime instance for a specific weekday (1..7) at [time]
+  static DateTime? _testNow;
+
+  /// Optional clock override for deterministic scheduling unit tests
+  @visibleForTesting
+  static set testNow(DateTime? now) => _testNow = now;
+
+  static tz.TZDateTime _nowTz() {
+    _ensureTimeZonesInitialized();
+    final override = _testNow;
+    if (override != null) {
+      return tz.TZDateTime(
+        tz.local,
+        override.year,
+        override.month,
+        override.day,
+        override.hour,
+        override.minute,
+        override.second,
+      );
+    }
+    return tz.TZDateTime.now(tz.local);
+  }
+
+  static tz.TZDateTime _effectiveStartAnchor(
+    tz.TZDateTime now,
+    DateTime? startDate,
+  ) {
+    if (startDate == null) return now;
+    final startDay = tz.TZDateTime(
+      tz.local,
+      startDate.year,
+      startDate.month,
+      startDate.day,
+    );
+    return startDay.isAfter(now) ? startDay : now;
+  }
+
+  /// Calculates the next TZDateTime instance for a specific weekday (1..7) at [time],
+  /// never earlier than [startDate] (if supplied).
   static tz.TZDateTime nextInstanceOfWeekdayAndTime(
     int weekday,
     TimeOfDay time, {
     DateTime? relativeTo,
+    DateTime? startDate,
   }) {
     _ensureTimeZonesInitialized();
     final now = relativeTo != null
@@ -553,29 +593,39 @@ class NotificationService {
             relativeTo.minute,
             relativeTo.second,
           )
-        : tz.TZDateTime.now(tz.local);
+        : _nowTz();
+    final anchor = _effectiveStartAnchor(now, startDate);
 
     tz.TZDateTime scheduledDate = tz.TZDateTime(
       tz.local,
-      now.year,
-      now.month,
-      now.day,
+      anchor.year,
+      anchor.month,
+      anchor.day,
       time.hour,
       time.minute,
     );
 
-    // If today is target weekday but time already passed, or if weekday doesn't match:
-    while (scheduledDate.weekday != weekday || scheduledDate.isBefore(now)) {
-      scheduledDate = scheduledDate.add(const Duration(days: 1));
+    // Advance by calendar days so wall-clock time stays consistent across DST
+    while (scheduledDate.weekday != weekday || scheduledDate.isBefore(anchor)) {
+      scheduledDate = tz.TZDateTime(
+        tz.local,
+        scheduledDate.year,
+        scheduledDate.month,
+        scheduledDate.day + 1,
+        time.hour,
+        time.minute,
+      );
     }
 
     return scheduledDate;
   }
 
-  /// Calculates the next TZDateTime instance for a daily time
+  /// Calculates the next TZDateTime instance for a daily time,
+  /// never earlier than [startDate] (if supplied).
   static tz.TZDateTime nextInstanceOfTime(
     TimeOfDay time, {
     DateTime? relativeTo,
+    DateTime? startDate,
   }) {
     _ensureTimeZonesInitialized();
     final now = relativeTo != null
@@ -588,28 +638,40 @@ class NotificationService {
             relativeTo.minute,
             relativeTo.second,
           )
-        : tz.TZDateTime.now(tz.local);
+        : _nowTz();
+    final anchor = _effectiveStartAnchor(now, startDate);
 
     tz.TZDateTime scheduledDate = tz.TZDateTime(
       tz.local,
-      now.year,
-      now.month,
-      now.day,
+      anchor.year,
+      anchor.month,
+      anchor.day,
       time.hour,
       time.minute,
     );
 
-    if (scheduledDate.isBefore(now)) {
-      scheduledDate = scheduledDate.add(const Duration(days: 1));
+    if (scheduledDate.isBefore(anchor)) {
+      scheduledDate = tz.TZDateTime(
+        tz.local,
+        scheduledDate.year,
+        scheduledDate.month,
+        scheduledDate.day + 1,
+        time.hour,
+        time.minute,
+      );
     }
     return scheduledDate;
   }
 
-  /// Calculates the next TZDateTime instance for a monthly reminder on [dayOfMonth] at [time]
-  static tz.TZDateTime nextInstanceOfMonthly(
+  /// Calculates the next [count] TZDateTime instances for a monthly reminder
+  /// on [dayOfMonth] at [time], clamping days 29-31 to the last day of shorter
+  /// months and returning to [dayOfMonth] in longer months.
+  static List<tz.TZDateTime> upcomingMonthlyInstances(
     int dayOfMonth,
     TimeOfDay time, {
     DateTime? relativeTo,
+    DateTime? startDate,
+    int count = 6,
   }) {
     _ensureTimeZonesInitialized();
     final now = relativeTo != null
@@ -622,36 +684,19 @@ class NotificationService {
             relativeTo.minute,
             relativeTo.second,
           )
-        : tz.TZDateTime.now(tz.local);
+        : _nowTz();
+    final anchor = _effectiveStartAnchor(now, startDate);
 
-    int year = now.year;
-    int month = now.month;
-
+    final results = <tz.TZDateTime>[];
+    int year = anchor.year;
+    int month = anchor.month;
     int maxDaysInMonth(int y, int m) => DateTime(y, m + 1, 0).day;
 
-    int safeDay = dayOfMonth > maxDaysInMonth(year, month)
-        ? maxDaysInMonth(year, month)
-        : dayOfMonth;
-
-    tz.TZDateTime scheduledDate = tz.TZDateTime(
-      tz.local,
-      year,
-      month,
-      safeDay,
-      time.hour,
-      time.minute,
-    );
-
-    if (scheduledDate.isBefore(now)) {
-      month++;
-      if (month > 12) {
-        month = 1;
-        year++;
-      }
-      safeDay = dayOfMonth > maxDaysInMonth(year, month)
+    while (results.length < count) {
+      final safeDay = dayOfMonth > maxDaysInMonth(year, month)
           ? maxDaysInMonth(year, month)
           : dayOfMonth;
-      scheduledDate = tz.TZDateTime(
+      final candidate = tz.TZDateTime(
         tz.local,
         year,
         month,
@@ -659,8 +704,33 @@ class NotificationService {
         time.hour,
         time.minute,
       );
+      if (!candidate.isBefore(anchor)) {
+        results.add(candidate);
+      }
+      month++;
+      if (month > 12) {
+        month = 1;
+        year++;
+      }
     }
-    return scheduledDate;
+    return results;
+  }
+
+  /// Calculates the next TZDateTime instance for a monthly reminder on [dayOfMonth] at [time],
+  /// never earlier than [startDate] (if supplied).
+  static tz.TZDateTime nextInstanceOfMonthly(
+    int dayOfMonth,
+    TimeOfDay time, {
+    DateTime? relativeTo,
+    DateTime? startDate,
+  }) {
+    return upcomingMonthlyInstances(
+      dayOfMonth,
+      time,
+      relativeTo: relativeTo,
+      startDate: startDate,
+      count: 1,
+    ).first;
   }
 
   /// Schedules notifications for a reminder based on its category, date, time, and repeat configuration.
@@ -823,7 +893,7 @@ class NotificationService {
     Future<void> scheduleEarlyAlert(tz.TZDateTime scheduledDate, int earlySlot) async {
       if (leadMinutes <= 0) return;
       final earlyDate = scheduledDate.subtract(Duration(minutes: leadMinutes));
-      final tzNow = tz.TZDateTime.now(tz.local);
+      final tzNow = _nowTz();
       if (earlyDate.isAfter(tzNow)) {
         final earlyNotifId = getNotificationId(id, earlySlot);
         final earlyTitle = '[Upcoming in $leadMinutes min] $title';
@@ -839,6 +909,16 @@ class NotificationService {
         await logScheduled(earlyNotifId, earlyDate, 'Early(lead=$leadMinutes min)');
       }
     }
+
+    final tzNow = _nowTz();
+    final todayDay = tz.TZDateTime(tz.local, tzNow.year, tzNow.month, tzNow.day);
+    final startDay = tz.TZDateTime(
+      tz.local,
+      reminder.date.year,
+      reminder.date.month,
+      reminder.date.day,
+    );
+    final startsInFuture = startDay.isAfter(todayDay);
 
     // If Alarm Mode is ON: schedule full-screen looping alarm via AlarmService
     if (alarmModeEnabled) {
@@ -859,21 +939,35 @@ class NotificationService {
         if (RepeatUtil.isCustomRepeat(reminder.repeat)) {
           final days = RepeatUtil.parseCustomRepeatDays(reminder.repeat);
           for (final day in days) {
-            final scheduledDate = nextInstanceOfWeekdayAndTime(day, reminder.time);
+            final scheduledDate = nextInstanceOfWeekdayAndTime(
+              day,
+              reminder.time,
+              startDate: reminder.date,
+            );
             await scheduleEarlyAlert(scheduledDate, day);
           }
         } else if (reminder.repeat == 'Daily') {
-          final scheduledDate = nextInstanceOfTime(reminder.time);
+          final scheduledDate = nextInstanceOfTime(
+            reminder.time,
+            startDate: reminder.date,
+          );
           await scheduleEarlyAlert(scheduledDate, 8);
         } else if (reminder.repeat == 'Weekly') {
           final day = reminder.date.weekday;
-          final scheduledDate = nextInstanceOfWeekdayAndTime(day, reminder.time);
+          final scheduledDate = nextInstanceOfWeekdayAndTime(
+            day,
+            reminder.time,
+            startDate: reminder.date,
+          );
           await scheduleEarlyAlert(scheduledDate, 8);
         } else if (reminder.repeat == 'Monthly') {
-          final scheduledDate = nextInstanceOfMonthly(reminder.date.day, reminder.time);
+          final scheduledDate = nextInstanceOfMonthly(
+            reminder.date.day,
+            reminder.time,
+            startDate: reminder.date,
+          );
           await scheduleEarlyAlert(scheduledDate, 8);
         } else {
-          final tzNow = tz.TZDateTime.now(tz.local);
           final scheduledDate = tz.TZDateTime(
             tz.local,
             reminder.date.year,
@@ -895,11 +989,193 @@ class NotificationService {
 
     try {
       if (RepeatUtil.isCustomRepeat(reminder.repeat)) {
-        // Schedule notifications on each selected weekday
         final days = RepeatUtil.parseCustomRepeatDays(reminder.repeat);
-        for (final day in days) {
+        if (!startsInFuture) {
+          // Active now or already started: register weekly repeating per day
+          for (final day in days) {
+            final notifId = getNotificationId(id, day);
+            final scheduledDate = nextInstanceOfWeekdayAndTime(
+              day,
+              reminder.time,
+              startDate: reminder.date,
+            );
+
+            await _localNotifications.zonedSchedule(
+              notifId,
+              title,
+              body,
+              scheduledDate,
+              details,
+              androidScheduleMode: scheduleMode,
+              matchDateTimeComponents: DateTimeComponents.dayOfWeekAndTime,
+              payload: '$basePayload&day=$day',
+            );
+            await logScheduled(notifId, scheduledDate, 'Custom(day=$day)');
+            await scheduleEarlyAlert(scheduledDate, day);
+          }
+        } else if (days.isNotEmpty) {
+          // Starts in the future: schedule concrete dates across slots 0..7 so OS
+          // does not fire before startDate using matchDateTimeComponents.
+          final anchor = _effectiveStartAnchor(tzNow, reminder.date);
+          final selectedSet = days.toSet();
+          final futureOccurrences = <tz.TZDateTime>[];
+          for (int i = 0; i < 56 && futureOccurrences.length < 8; i++) {
+            final candidate = tz.TZDateTime(
+              tz.local,
+              anchor.year,
+              anchor.month,
+              anchor.day + i,
+              reminder.time.hour,
+              reminder.time.minute,
+            );
+            if (!candidate.isBefore(anchor) &&
+                selectedSet.contains(candidate.weekday)) {
+              futureOccurrences.add(candidate);
+            }
+          }
+          for (int i = 0; i < futureOccurrences.length; i++) {
+            final occ = futureOccurrences[i];
+            final notifId = getNotificationId(id, i);
+            await _localNotifications.zonedSchedule(
+              notifId,
+              title,
+              body,
+              occ,
+              details,
+              androidScheduleMode: scheduleMode,
+              payload: '$basePayload&day=${occ.weekday}',
+            );
+            await logScheduled(notifId, occ, 'CustomFuture(slot=$i)');
+          }
+          if (futureOccurrences.isNotEmpty) {
+            await scheduleEarlyAlert(futureOccurrences.first, 8);
+          }
+        }
+      } else if (reminder.repeat == 'Daily') {
+        final firstDate = nextInstanceOfTime(
+          reminder.time,
+          startDate: reminder.date,
+        );
+        if (!startsInFuture) {
+          final notifId = getNotificationId(id, 0);
+          await _localNotifications.zonedSchedule(
+            notifId,
+            title,
+            body,
+            firstDate,
+            details,
+            androidScheduleMode: scheduleMode,
+            matchDateTimeComponents: DateTimeComponents.time,
+            payload: '$basePayload&repeat=Daily',
+          );
+          await logScheduled(notifId, firstDate, 'Daily');
+          await scheduleEarlyAlert(firstDate, 8);
+        } else {
+          // Future start date: schedule first 8 daily slots without matchDateTimeComponents
+          for (int i = 0; i < 8; i++) {
+            final occ = tz.TZDateTime(
+              tz.local,
+              firstDate.year,
+              firstDate.month,
+              firstDate.day + i,
+              reminder.time.hour,
+              reminder.time.minute,
+            );
+            final notifId = getNotificationId(id, i);
+            await _localNotifications.zonedSchedule(
+              notifId,
+              title,
+              body,
+              occ,
+              details,
+              androidScheduleMode: scheduleMode,
+              payload: '$basePayload&repeat=Daily',
+            );
+            await logScheduled(notifId, occ, 'DailyFuture(slot=$i)');
+          }
+          await scheduleEarlyAlert(firstDate, 8);
+        }
+      } else if (reminder.repeat == 'Weekly') {
+        final day = reminder.date.weekday;
+        final firstDate = nextInstanceOfWeekdayAndTime(
+          day,
+          reminder.time,
+          startDate: reminder.date,
+        );
+        if (!startsInFuture) {
           final notifId = getNotificationId(id, day);
-          final scheduledDate = nextInstanceOfWeekdayAndTime(day, reminder.time);
+          await _localNotifications.zonedSchedule(
+            notifId,
+            title,
+            body,
+            firstDate,
+            details,
+            androidScheduleMode: scheduleMode,
+            matchDateTimeComponents: DateTimeComponents.dayOfWeekAndTime,
+            payload: '$basePayload&repeat=Weekly',
+          );
+          await logScheduled(notifId, firstDate, 'Weekly');
+          await scheduleEarlyAlert(firstDate, 8);
+        } else {
+          // Future start date: schedule first 8 weekly slots without matchDateTimeComponents
+          for (int i = 0; i < 8; i++) {
+            final occ = tz.TZDateTime(
+              tz.local,
+              firstDate.year,
+              firstDate.month,
+              firstDate.day + (i * 7),
+              reminder.time.hour,
+              reminder.time.minute,
+            );
+            final notifId = getNotificationId(id, i);
+            await _localNotifications.zonedSchedule(
+              notifId,
+              title,
+              body,
+              occ,
+              details,
+              androidScheduleMode: scheduleMode,
+              payload: '$basePayload&repeat=Weekly',
+            );
+            await logScheduled(notifId, occ, 'WeeklyFuture(slot=$i)');
+          }
+          await scheduleEarlyAlert(firstDate, 8);
+        }
+      } else if (reminder.repeat == 'Monthly') {
+        // Months shorter than 29/30/31 days cannot use DateTimeComponents.dayOfMonthAndTime
+        // because OS repeat locks a fixed day-of-month or skips shorter months.
+        // Future start dates also require concrete schedules to prevent firing early.
+        if (reminder.date.day >= 29 || startsInFuture) {
+          final occurrences = upcomingMonthlyInstances(
+            reminder.date.day,
+            reminder.time,
+            startDate: reminder.date,
+            count: 6,
+          );
+          for (int i = 0; i < occurrences.length; i++) {
+            final occ = occurrences[i];
+            final notifId = getNotificationId(id, i);
+            await _localNotifications.zonedSchedule(
+              notifId,
+              title,
+              body,
+              occ,
+              details,
+              androidScheduleMode: scheduleMode,
+              payload: '$basePayload&repeat=Monthly',
+            );
+            await logScheduled(notifId, occ, 'MonthlyClamped(slot=$i)');
+          }
+          if (occurrences.isNotEmpty) {
+            await scheduleEarlyAlert(occurrences.first, 8);
+          }
+        } else {
+          final notifId = getNotificationId(id, 0);
+          final scheduledDate = nextInstanceOfMonthly(
+            reminder.date.day,
+            reminder.time,
+            startDate: reminder.date,
+          );
 
           await _localNotifications.zonedSchedule(
             notifId,
@@ -908,64 +1184,14 @@ class NotificationService {
             scheduledDate,
             details,
             androidScheduleMode: scheduleMode,
-            matchDateTimeComponents: DateTimeComponents.dayOfWeekAndTime,
-            payload: '$basePayload&day=$day',
+            matchDateTimeComponents: DateTimeComponents.dayOfMonthAndTime,
+            payload: '$basePayload&repeat=Monthly',
           );
-          await logScheduled(notifId, scheduledDate, 'Custom(day=$day)');
-          await scheduleEarlyAlert(scheduledDate, day);
+          await logScheduled(notifId, scheduledDate, 'Monthly');
+          await scheduleEarlyAlert(scheduledDate, 8);
         }
-      } else if (reminder.repeat == 'Daily') {
-        final notifId = getNotificationId(id, 0);
-        final scheduledDate = nextInstanceOfTime(reminder.time);
-
-        await _localNotifications.zonedSchedule(
-          notifId,
-          title,
-          body,
-          scheduledDate,
-          details,
-          androidScheduleMode: scheduleMode,
-          matchDateTimeComponents: DateTimeComponents.time,
-          payload: '$basePayload&repeat=Daily',
-        );
-        await logScheduled(notifId, scheduledDate, 'Daily');
-        await scheduleEarlyAlert(scheduledDate, 8);
-      } else if (reminder.repeat == 'Weekly') {
-        final day = reminder.date.weekday;
-        final notifId = getNotificationId(id, day);
-        final scheduledDate = nextInstanceOfWeekdayAndTime(day, reminder.time);
-
-        await _localNotifications.zonedSchedule(
-          notifId,
-          title,
-          body,
-          scheduledDate,
-          details,
-          androidScheduleMode: scheduleMode,
-          matchDateTimeComponents: DateTimeComponents.dayOfWeekAndTime,
-          payload: '$basePayload&repeat=Weekly',
-        );
-        await logScheduled(notifId, scheduledDate, 'Weekly');
-        await scheduleEarlyAlert(scheduledDate, 8);
-      } else if (reminder.repeat == 'Monthly') {
-        final notifId = getNotificationId(id, 0);
-        final scheduledDate = nextInstanceOfMonthly(reminder.date.day, reminder.time);
-
-        await _localNotifications.zonedSchedule(
-          notifId,
-          title,
-          body,
-          scheduledDate,
-          details,
-          androidScheduleMode: scheduleMode,
-          matchDateTimeComponents: DateTimeComponents.dayOfMonthAndTime,
-          payload: '$basePayload&repeat=Monthly',
-        );
-        await logScheduled(notifId, scheduledDate, 'Monthly');
-        await scheduleEarlyAlert(scheduledDate, 8);
       } else {
         // One-time reminder ('None' or specific date)
-        final tzNow = tz.TZDateTime.now(tz.local);
         final scheduledDate = tz.TZDateTime(
           tz.local,
           reminder.date.year,

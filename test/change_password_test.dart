@@ -92,10 +92,10 @@ void main() {
       expect(successAuth, isNotNull);
       expect(successAuth!['id'], equals(testUserId));
 
-      // Test I: Simulate restart / re-init from storage
+      // Test I: Non-password profile metadata remains persisted with no stored password
       final localUser = await PrefService.getUserByEmail(testEmail);
       expect(localUser, isNotNull);
-      expect(localUser!['password'], equals(newPassword));
+      expect(localUser!.containsKey('password'), isFalse);
     });
 
     test('Test B: Incorrect current password returns "Current password is incorrect." and does not update', () async {

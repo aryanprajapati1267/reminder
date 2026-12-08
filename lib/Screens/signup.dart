@@ -88,11 +88,6 @@ class _SignupScreenState extends State<SignupScreen> {
       return;
     }
 
-    if (await PrefService.isEmailRegistered(email)) {
-      _showSnackBar('An account with this email already exists.', isError: true);
-      return;
-    }
-
     setState(() {
       _isLoading = true;
     });
@@ -101,10 +96,11 @@ class _SignupScreenState extends State<SignupScreen> {
 
     if (!mounted) return;
 
+    setState(() {
+      _isLoading = false;
+    });
+
     if (otpResult['success'] == true) {
-      setState(() {
-        _isLoading = false;
-      });
       Navigator.push(
         context,
         MaterialPageRoute(
@@ -119,43 +115,9 @@ class _SignupScreenState extends State<SignupScreen> {
           ),
         ),
       );
-    } else if (otpResult['isLegacyBackend'] == true ||
-        otpResult['message'] == 'Invalid POST action') {
-      // Backend does not have OTP handlers deployed yet:
-      // Directly create account using 'signup' action so user is NEVER blocked by 'Invalid POST action'!
-      final registered = await PrefService.registerUser(
-        name: name,
-        email: email,
-        password: password,
-      );
-
-      if (!mounted) return;
-
-      setState(() {
-        _isLoading = false;
-      });
-
-      if (registered) {
-        _showSnackBar('Account created successfully! Please login.', isError: false);
-        Future.delayed(const Duration(milliseconds: 1200), () {
-          if (!mounted) return;
-          if (Navigator.canPop(context)) {
-            Navigator.pop(context);
-          } else {
-            Navigator.pushReplacement(
-              context,
-              MaterialPageRoute(builder: (context) => const LoginScreen()),
-            );
-          }
-        });
-      } else {
-        _showSnackBar('An account with this email already exists.', isError: true);
-      }
     } else {
-      setState(() {
-        _isLoading = false;
-      });
-      final message = otpResult['message'] as String? ?? 'An account with this email already exists.';
+      final message = otpResult['message'] as String? ??
+          'Could not send verification code. Please try again.';
       _showSnackBar(message, isError: true);
     }
   }

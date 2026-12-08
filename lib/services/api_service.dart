@@ -15,8 +15,9 @@ abstract class ApiService {
   @GET("")
   Future<dynamic> getReminders(
     @Query("action") String action,
-    @Query("userId") String userId,
-  );
+    @Query("userId") String userId, {
+    @Query("token") String? token,
+  });
 
   @POST("")
   Future<dynamic> updateReminder(

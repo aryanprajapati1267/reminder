@@ -192,7 +192,7 @@ void main() {
 
   group('Medicine Reminder Scheduling & Speech Tests', () {
     test('6. Schedules Medicine reminder with alarm sound, urgent vibration, and medicine payload', () async {
-      final futureDate = DateTime.now().add(const Duration(days: 1));
+      final activeDate = DateTime.now();
       final medicineReminder = Reminder(
         id: 'REM-MED-202',
         userId: 'user_test',
@@ -200,7 +200,7 @@ void main() {
         description: 'Take with evening meal',
         category: 'Medicine',
         priority: 'High',
-        date: futureDate,
+        date: activeDate,
         time: const TimeOfDay(hour: 20, minute: 0),
         repeat: 'Daily',
         completed: false,

@@ -22,7 +22,38 @@ void main() {
       email: 'alex.morgan@example.com',
       name: 'Alex Morgan',
       userId: 'test-user-123',
+      token: 'mock-session-token',
     );
+    PrefService.setMockHandler((payload) async {
+      final action = payload['action'];
+      if (action == 'changePassword') {
+        return {'success': true, 'message': 'Password updated successfully'};
+      }
+      if (action == 'sendResetOtp') {
+        return {'success': true, 'message': 'Password reset OTP sent successfully'};
+      }
+      if (action == 'verifyOtp') {
+        if (payload['otp'] == '123456') {
+          return {
+            'success': true,
+            'message': 'OTP verified successfully',
+            'resetToken': 'mock-reset-token-123',
+          };
+        }
+        return {'success': false, 'message': 'Invalid or expired OTP'};
+      }
+      if (action == 'resetPassword') {
+        if (payload['resetToken'] == 'mock-reset-token-123') {
+          return {'success': true, 'message': 'Password reset successfully'};
+        }
+        return {'success': false, 'message': 'Missing reset verification'};
+      }
+      return {'success': true};
+    });
+  });
+
+  tearDown(() {
+    PrefService.setMockHandler(null);
   });
 
   group('1. ProfileScreen Widget Tests', () {

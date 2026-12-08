@@ -261,7 +261,7 @@ void main() {
         description: 'Standup',
         category: 'Work',
         priority: 'Medium',
-        date: DateTime.now().add(const Duration(days: 1)),
+        date: DateTime.now(),
         time: const TimeOfDay(hour: 10, minute: 0),
         repeat: 'Daily',
         completed: false,

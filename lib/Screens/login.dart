@@ -59,6 +59,7 @@ class _LoginScreenState extends State<LoginScreen> {
         email: user['email'] ?? email,
         name: user['name'] as String?,
         userId: user['id']?.toString(),
+        token: user['token']?.toString(),
       );
 
       if (!mounted) return;

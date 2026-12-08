@@ -1,7 +1,6 @@
 import 'dart:convert';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
-import 'package:pretty_dio_logger/pretty_dio_logger.dart';
 import 'api_service.dart';
 
 class ApiClient {
@@ -22,19 +21,6 @@ class ApiClient {
           validateStatus: (status) => status != null && status < 500,
         ),
       );
-
-      if (!kReleaseMode) {
-        _dio!.interceptors.add(
-          PrettyDioLogger(
-            requestHeader: false,
-            requestBody: true,
-            responseBody: true,
-            responseHeader: false,
-            error: true,
-            compact: true,
-          ),
-        );
-      }
 
       _dio!.interceptors.add(
         InterceptorsWrapper(
@@ -95,7 +81,11 @@ class ApiClient {
             return handler.next(response);
           },
           onError: (error, handler) {
-            debugPrint('DEBUG: ApiClient Dio error: ${error.message}');
+            final safeMsg = (error.message ?? '').replaceAll(
+              RegExp(r'(token|password|otp|resetToken)=[^&\s]+', caseSensitive: false),
+              r'$1=***',
+            );
+            debugPrint('DEBUG: ApiClient Dio error: $safeMsg');
             return handler.next(error);
           },
         ),

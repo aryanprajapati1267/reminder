@@ -162,11 +162,13 @@ class _OtpVerificationScreenState extends State<OtpVerificationScreen> {
           final userName = userMap['name'] as String?;
           final userEmail = userMap['email'] as String? ?? widget.email;
           final userId = userMap['id']?.toString();
+          final token = userMap['token']?.toString();
 
           await PrefService.saveUserSession(
             email: userEmail,
             name: userName,
             userId: userId,
+            token: token,
           );
 
           if (!mounted) return;

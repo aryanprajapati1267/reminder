@@ -9,33 +9,68 @@ import 'package:reminder/Screens/home.dart';
 import 'package:reminder/Screens/splash.dart';
 
 void main() {
+  late Map<String, Map<String, dynamic>> mockServerUsers;
+
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
     await SharedPrefUtil.init();
+    mockServerUsers = {
+      'test@example.com': {
+        'id': 'USER_TEST_1',
+        'name': 'Test User',
+        'email': 'test@example.com',
+        'password': 'Password123!',
+      },
+    };
     PrefService.setMockHandler((payload) async {
       final action = payload['action'];
+      if (action == 'sendSignupOtp') {
+        final email = (payload['email'] ?? '').toString().trim().toLowerCase();
+        if (mockServerUsers.containsKey(email)) {
+          return {'success': false, 'message': 'An account with this email already exists.'};
+        }
+        return {'success': true, 'message': 'Signup OTP sent successfully'};
+      }
+      if (action == 'verifyOtp') {
+        if (payload['otp'] == '123456') {
+          return {'success': true, 'message': 'OTP verified successfully'};
+        }
+        return {'success': false, 'message': 'Invalid or expired OTP'};
+      }
       if (action == 'signup') {
+        final rawEmail = (payload['email'] ?? '').toString().trim();
+        final email = rawEmail.toLowerCase();
+        if (mockServerUsers.containsKey(email)) {
+          return {'success': false, 'message': 'Email is already registered'};
+        }
+        final id = 'USER_TEST_${mockServerUsers.length + 1}';
+        mockServerUsers[email] = {
+          'id': id,
+          'name': payload['name'],
+          'email': rawEmail,
+          'password': payload['password'],
+        };
         return {
           'success': true,
           'message': 'Account created successfully',
-          'user': {'id': 'USER_TEST_1', 'name': payload['name'], 'email': payload['email']},
-        };
-      }
-      if (action == 'sendSignupOtp') {
-        return {
-          'success': false,
-          'isLegacyBackend': true,
-          'message': 'Invalid POST action',
+          'user': {'id': id, 'name': payload['name'], 'email': rawEmail},
         };
       }
       if (action == 'login') {
-        if (payload['email'] == 'test@example.com' && payload['password'] == 'Password123!') {
+        final email = (payload['email'] ?? '').toString().trim().toLowerCase();
+        final stored = mockServerUsers[email];
+        if (stored != null && stored['password'] == payload['password']) {
           return {
             'success': true,
-            'user': {'id': 'USER_TEST_1', 'name': 'Test User', 'email': 'test@example.com'},
+            'token': 'MOCK_TOKEN_${stored['id']}',
+            'user': {
+              'id': stored['id'],
+              'name': stored['name'],
+              'email': stored['email'],
+            },
           };
         }
-        return {'success': false, 'message': 'Invalid credentials'};
+        return {'success': false, 'message': 'Invalid email or password'};
       }
       if (action == 'getReminders') {
         return {
@@ -67,23 +102,24 @@ void main() {
   });
 
   group('PrefService Authentication Unit Tests', () {
-    test('Register new user succeeds and saves details', () async {
-      expect(await PrefService.isEmailRegistered('test@example.com'), isFalse);
+    test('Register new user succeeds and saves non-password profile details', () async {
+      expect(await PrefService.isEmailRegistered('newuser@example.com'), isFalse);
 
       final success = await PrefService.registerUser(
-        name: 'Test User',
-        email: 'test@example.com',
+        name: 'New User',
+        email: 'newuser@example.com',
         password: 'Password123!',
       );
 
       expect(success, isTrue);
-      expect(await PrefService.isEmailRegistered('test@example.com'), isTrue);
-      expect(await PrefService.isEmailRegistered('TEST@EXAMPLE.COM'), isTrue); // Case-insensitive
+      expect(await PrefService.isEmailRegistered('newuser@example.com'), isTrue);
+      expect(await PrefService.isEmailRegistered('NEWUSER@EXAMPLE.COM'), isTrue); // Case-insensitive
 
-      final user = await PrefService.getUserByEmail('test@example.com');
+      final user = await PrefService.getUserByEmail('newuser@example.com');
       expect(user, isNotNull);
-      expect(user!['name'], 'Test User');
-      expect(user['email'], 'test@example.com');
+      expect(user!['name'], 'New User');
+      expect(user['email'], 'newuser@example.com');
+      expect(user.containsKey('password'), isFalse);
     });
 
     test('Register duplicate email returns false', () async {
@@ -279,12 +315,12 @@ void main() {
       final buttonFinder = find.widgetWithText(ElevatedButton, 'Create Account');
       await tester.ensureVisible(buttonFinder);
       await tester.tap(buttonFinder);
-      await tester.pump();
+      await tester.pumpAndSettle();
 
       expect(find.text('An account with this email already exists.'), findsOneWidget);
     });
 
-    testWidgets('8 & 9. Valid signup creates account and navigates to LoginScreen', (WidgetTester tester) async {
+    testWidgets('8 & 9. Valid signup verifies OTP, creates account, and navigates to LoginScreen', (WidgetTester tester) async {
       tester.view.physicalSize = const Size(1080, 2400);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(() => tester.view.resetPhysicalSize());
@@ -298,8 +334,13 @@ void main() {
       final buttonFinder = find.widgetWithText(ElevatedButton, 'Create Account');
       await tester.ensureVisible(buttonFinder);
       await tester.tap(buttonFinder);
+      await tester.pumpAndSettle();
+
+      // Must go to OTP verification first (never create account without OTP)
+      expect(find.text('Verify Your Email'), findsOneWidget);
+      await tester.enterText(find.byType(TextField), '123456');
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 1300));
+      await tester.tap(find.text('Verify OTP'));
       await tester.pumpAndSettle();
 
       expect(await PrefService.isEmailRegistered('alice@example.com'), isTrue);
@@ -385,6 +426,12 @@ void main() {
 
   group('Splash and Navigation Flow Tests', () {
     testWidgets('Splash Screen transitions to HomeScreen (Dashboard)', (WidgetTester tester) async {
+      await PrefService.saveUserSession(
+        email: 'splash@example.com',
+        name: 'Splash User',
+        userId: 'USER_SPLASH_1',
+        token: 'TOKEN_SPLASH_1',
+      );
       await tester.pumpWidget(const MaterialApp(home: SplashScreen()));
       expect(find.byType(SplashScreen), findsOneWidget);
       expect(find.text('Smart Reminder'), findsOneWidget);

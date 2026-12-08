@@ -1,7 +1,6 @@
 import 'dart:convert';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
-import 'package:pretty_dio_logger/pretty_dio_logger.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/reminder.dart';
 import '../utils/shared_pref_util.dart';
@@ -15,10 +14,115 @@ class PrefService {
   static const String _keyUserName = 'userName';
   static const String _keyUserEmail = 'userEmail';
   static const String _keyUserId = 'userId';
+  static const String _keySessionToken = 'sessionToken';
   static const String _keyProfileImagePath = 'userProfileImagePath';
   static const String _keyProfileImagePrefix = 'profile_image_';
   static const String _keyRegisteredUsers = 'registered_users';
   static const String _keyOneSignalVerificationShown = 'onesignal_verification_shown';
+
+  static const Set<String> _sensitiveLogKeys = {
+    'password',
+    'currentpassword',
+    'newpassword',
+    'token',
+    'sessiontoken',
+    'resettoken',
+    'otp',
+  };
+
+  /// Redacts passwords, OTPs, and session/reset tokens before logging maps.
+  @visibleForTesting
+  static Map<String, dynamic> sanitizeForLog(Map<String, dynamic> data) {
+    return data.map((key, value) {
+      if (_sensitiveLogKeys.contains(key.toString().trim().toLowerCase())) {
+        return MapEntry(key, '***');
+      }
+      if (value is Map) {
+        return MapEntry(key, sanitizeForLog(Map<String, dynamic>.from(value)));
+      }
+      return MapEntry(key, value);
+    });
+  }
+
+  /// Removes any legacy plaintext passwords persisted in SharedPreferences.
+  static Future<void> purgeStoredPasswords() async {
+    try {
+      await SharedPrefUtil.remove('password');
+      await SharedPrefUtil.remove('userPassword');
+      await SharedPrefUtil.remove('user_password');
+
+      final raw = await SharedPrefUtil.getStringAsync(_keyRegisteredUsers);
+      if (raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is List) {
+          bool changed = false;
+          final cleaned = <Map<String, dynamic>>[];
+          for (final entry in decoded) {
+            if (entry is Map) {
+              final map = Map<String, dynamic>.from(entry);
+              if (map.containsKey('password')) {
+                map.remove('password');
+                changed = true;
+              }
+              cleaned.add(map);
+            }
+          }
+          if (changed) {
+            await SharedPrefUtil.setJsonList(_keyRegisteredUsers, cleaned);
+          }
+        }
+      }
+    } catch (e) {
+      debugPrint('DEBUG: Error purging stored passwords: $e');
+    }
+  }
+
+  static Future<void> _upsertLocalUserProfileCache({
+    required String email,
+    String? name,
+    String? id,
+  }) async {
+    final cleanEmail = email.trim().toLowerCase();
+    if (cleanEmail.isEmpty) return;
+    final users = await getRegisteredUsers();
+    int userIndex = -1;
+    for (int i = 0; i < users.length; i++) {
+      if ((users[i]['email'] as String? ?? '').trim().toLowerCase() == cleanEmail) {
+        userIndex = i;
+        break;
+      }
+    }
+    if (userIndex != -1) {
+      users[userIndex].remove('password');
+      if (name != null && name.trim().isNotEmpty) {
+        users[userIndex]['name'] = name.trim();
+      }
+      if (id != null && id.trim().isNotEmpty) {
+        users[userIndex]['id'] = id.trim();
+      }
+    } else {
+      users.add({
+        'name': (name != null && name.trim().isNotEmpty) ? name.trim() : 'User',
+        'email': cleanEmail,
+        if (id != null && id.trim().isNotEmpty) 'id': id.trim(),
+      });
+    }
+    await SharedPrefUtil.setJsonList(_keyRegisteredUsers, users);
+  }
+
+  static Future<String?> getSessionToken() async {
+    final token = (await SharedPrefUtil.getStringAsync(_keySessionToken)).trim();
+    return token.isNotEmpty ? token : null;
+  }
+
+  static Future<void> setSessionToken(String? token) async {
+    final clean = (token ?? '').trim();
+    if (clean.isEmpty) {
+      await SharedPrefUtil.remove(_keySessionToken);
+    } else {
+      await SharedPrefUtil.setString(_keySessionToken, clean);
+    }
+  }
 
   static const String appsScriptUrl =
       'https://script.google.com/macros/s/AKfycbzalNpjBOBpBiCTve99EY7oDF_v_y8Qa0cnddHwfTJqx6vk2MoqIBGy--4d831XUmJHFQ/exec';
@@ -41,18 +145,6 @@ class PrefService {
         validateStatus: (status) => status != null && status < 500,
       ),
     );
-    if (!kReleaseMode) {
-      dio.interceptors.add(
-        PrettyDioLogger(
-          requestHeader: false,
-          requestBody: true,
-          responseBody: true,
-          responseHeader: false,
-          error: true,
-          compact: true,
-        ),
-      );
-    }
     return dio;
   }();
 
@@ -142,26 +234,12 @@ class PrefService {
     return await _postToAppsScript(payload);
   }
 
-  /// Register a new user (returns true on success)
+  /// Register a new user (returns true ONLY when server confirms creation)
   static Future<bool> registerUser({
     required String name,
     required String email,
     required String password,
   }) async {
-    final cleanEmail = email.trim().toLowerCase();
-    if (await isEmailRegistered(cleanEmail)) {
-      return false;
-    }
-
-    // Keep local cache updated for offline/testing support
-    final users = await getRegisteredUsers();
-    users.add({
-      'name': name.trim(),
-      'email': email.trim(),
-      'password': password,
-    });
-    await SharedPrefUtil.setJsonList(_keyRegisteredUsers, users);
-
     final result = await registerUserApi(
       name: name,
       email: email,
@@ -169,17 +247,23 @@ class PrefService {
     );
 
     if (result['success'] == true) {
+      String? createdId;
       if (result['user'] is Map<String, dynamic>) {
         final u = result['user'] as Map<String, dynamic>;
-        if (u['id'] != null) {
-          await SharedPrefUtil.setString(_keyUserId, u['id'].toString());
+        if (u['id'] != null && u['id'].toString().trim().isNotEmpty) {
+          createdId = u['id'].toString().trim();
+          await SharedPrefUtil.setString(_keyUserId, createdId);
         }
       }
+      await _upsertLocalUserProfileCache(
+        email: email,
+        name: name,
+        id: createdId,
+      );
       return true;
     }
 
-    // Returns true if registered locally as fallback
-    return users.any((u) => (u['email'] as String? ?? '').trim().toLowerCase() == cleanEmail);
+    return false;
   }
 
   /// Add a new reminder to Google Sheets via Retrofit / ApiClient
@@ -211,10 +295,13 @@ class PrefService {
       timeStr = timeStr.split('•').last.trim();
     }
 
-    // The Apps Script expects action 'addReminder' with: action, userId, title, description, date, time, category, priority, repeat, status, completed
+    final sessionToken = await getSessionToken();
+
+    // The Apps Script expects action 'addReminder' with: action, userId, title, description, date, time, category, priority, repeat, status, completed, token
     final payload = <String, dynamic>{
       'action': 'addReminder',
       'userId': userId,
+      if (sessionToken != null && sessionToken.isNotEmpty) 'token': sessionToken,
       'title': reminder['fullTitle'] ?? reminder['title'] ?? 'New Reminder',
       'description': reminder['fullDescription'] ?? reminder['description'] ?? '',
       'date': dateStr,
@@ -227,7 +314,7 @@ class PrefService {
     };
 
     debugPrint('DEBUG: Adding reminder for userId = $userId');
-    debugPrint('DEBUG: addReminder request = $payload');
+    debugPrint('DEBUG: addReminder request = ${sanitizeForLog(payload)}');
 
     if (_mockHandler != null) {
       return await _mockHandler!(payload);
@@ -236,7 +323,7 @@ class PrefService {
     try {
       final response = await ApiClient.apiService.addReminder(payload);
       final responseMap = _parseResponseData(response);
-      debugPrint('DEBUG: addReminder response = $responseMap');
+      debugPrint('DEBUG: addReminder response = ${sanitizeForLog(responseMap)}');
       if (responseMap['success'] == true) {
         return responseMap;
       }
@@ -246,7 +333,7 @@ class PrefService {
 
     try {
       final fallbackResponse = await _postToAppsScript(payload);
-      debugPrint('DEBUG: addReminder fallback response = $fallbackResponse');
+      debugPrint('DEBUG: addReminder fallback response = ${sanitizeForLog(fallbackResponse)}');
       return fallbackResponse;
     } catch (e) {
       return {
@@ -287,8 +374,13 @@ class PrefService {
 
   static Future<List<Reminder>> _fetchRemindersInternal(String uid) async {
     debugPrint('DEBUG: Calling getReminders for userId = $uid');
+    final sessionToken = await getSessionToken();
     if (_mockHandler != null) {
-      final res = await _mockHandler!({'action': 'getReminders', 'userId': uid});
+      final res = await _mockHandler!({
+        'action': 'getReminders',
+        'userId': uid,
+        if (sessionToken != null && sessionToken.isNotEmpty) 'token': sessionToken,
+      });
       if (res['success'] == true) {
         final list = res['reminders'] ?? res['data'];
         if (list is List) {
@@ -301,9 +393,13 @@ class PrefService {
       return [];
     }
     try {
-      final response = await ApiClient.apiService.getReminders('getReminders', uid);
+      final response = await ApiClient.apiService.getReminders(
+        'getReminders',
+        uid,
+        token: sessionToken,
+      );
       final data = _parseResponseData(response);
-      debugPrint('DEBUG: getReminders response = $data');
+      debugPrint('DEBUG: getReminders response = ${sanitizeForLog(data)}');
       if (data['success'] == true) {
         final list = data['reminders'] ?? data['data'];
         if (list is List) {
@@ -321,8 +417,9 @@ class PrefService {
       final postData = await _postToAppsScript({
         'action': 'getReminders',
         'userId': uid,
+        if (sessionToken != null && sessionToken.isNotEmpty) 'token': sessionToken,
       });
-      debugPrint('DEBUG: getReminders fallback response = $postData');
+      debugPrint('DEBUG: getReminders fallback response = ${sanitizeForLog(postData)}');
       if (postData['success'] == true) {
         final list = postData['reminders'] ?? postData['data'];
         if (list is List) {
@@ -363,10 +460,12 @@ class PrefService {
       timeStr = timeStr.split('•').last.trim();
     }
 
+    final sessionToken = await getSessionToken();
     final payload = <String, dynamic>{
       'action': 'updateReminder',
       'id': reminder['id']?.toString() ?? reminder['ReminderID']?.toString() ?? '',
       'userId': userId,
+      if (sessionToken != null && sessionToken.isNotEmpty) 'token': sessionToken,
       'title': reminder['fullTitle'] ?? reminder['title'] ?? '',
       'description': reminder['fullDescription'] ?? reminder['description'] ?? '',
       'date': dateStr,
@@ -378,14 +477,14 @@ class PrefService {
       'completed': reminder['completed'] == true || reminder['isCompleted'] == true,
     };
 
-    debugPrint('DEBUG: updateReminder request = $payload');
+    debugPrint('DEBUG: updateReminder request = ${sanitizeForLog(payload)}');
     if (_mockHandler != null) {
       return await _mockHandler!(payload);
     }
     try {
       final response = await ApiClient.apiService.updateReminder(payload);
       final responseMap = _parseResponseData(response);
-      debugPrint('DEBUG: updateReminder response = $responseMap');
+      debugPrint('DEBUG: updateReminder response = ${sanitizeForLog(responseMap)}');
       if (responseMap['success'] == true) {
         return responseMap;
       }
@@ -395,7 +494,7 @@ class PrefService {
 
     try {
       final fallbackResponse = await _postToAppsScript(payload);
-      debugPrint('DEBUG: updateReminder fallback response = $fallbackResponse');
+      debugPrint('DEBUG: updateReminder fallback response = ${sanitizeForLog(fallbackResponse)}');
       return fallbackResponse;
     } catch (e) {
       return {'success': false, 'message': 'Failed to update reminder: $e'};
@@ -413,20 +512,22 @@ class PrefService {
       return {'success': false, 'message': 'No logged-in user session found.'};
     }
 
+    final sessionToken = await getSessionToken();
     final payload = <String, dynamic>{
       'action': 'deleteReminder',
       'id': id,
       'userId': uid,
+      if (sessionToken != null && sessionToken.isNotEmpty) 'token': sessionToken,
     };
 
-    debugPrint('DEBUG: deleteReminder request = $payload');
+    debugPrint('DEBUG: deleteReminder request = ${sanitizeForLog(payload)}');
     if (_mockHandler != null) {
       return await _mockHandler!(payload);
     }
     try {
       final response = await ApiClient.apiService.deleteReminder(payload);
       final responseMap = _parseResponseData(response);
-      debugPrint('DEBUG: deleteReminder response = $responseMap');
+      debugPrint('DEBUG: deleteReminder response = ${sanitizeForLog(responseMap)}');
       if (responseMap['success'] == true) {
         return responseMap;
       }
@@ -436,7 +537,7 @@ class PrefService {
 
     try {
       final fallbackResponse = await _postToAppsScript(payload);
-      debugPrint('DEBUG: deleteReminder fallback response = $fallbackResponse');
+      debugPrint('DEBUG: deleteReminder fallback response = ${sanitizeForLog(fallbackResponse)}');
       return fallbackResponse;
     } catch (e) {
       return {'success': false, 'message': 'Failed to delete reminder: $e'};
@@ -465,43 +566,31 @@ class PrefService {
       } else {
         userMap = {'email': email.trim()};
       }
-      if (userMap['id'] != null) {
-        await SharedPrefUtil.setString(_keyUserId, userMap['id'].toString());
+      userMap.remove('password');
+
+      final rawToken =
+          (result['token'] ?? result['sessionToken'] ?? userMap['token'] ?? '')
+              .toString()
+              .trim();
+      if (rawToken.isNotEmpty) {
+        userMap['token'] = rawToken;
+        await setSessionToken(rawToken);
       }
 
-      // Sync verified credentials to local registered users cache
-      final cleanEmail = email.trim().toLowerCase();
-      final users = await getRegisteredUsers();
-      int userIndex = -1;
-      for (int i = 0; i < users.length; i++) {
-        if ((users[i]['email'] as String? ?? '').trim().toLowerCase() == cleanEmail) {
-          userIndex = i;
-          break;
-        }
+      final userId = userMap['id']?.toString().trim() ?? '';
+      if (userId.isNotEmpty) {
+        await SharedPrefUtil.setString(_keyUserId, userId);
       }
+
+      // Sync verified non-password profile details locally
       final userName = userMap['name'] as String? ?? await getUserName() ?? 'User';
-      final userId = userMap['id']?.toString() ?? '';
-      if (userIndex != -1) {
-        users[userIndex]['password'] = password.trim();
-        if (userName.isNotEmpty) users[userIndex]['name'] = userName;
-        if (userId.isNotEmpty) users[userIndex]['id'] = userId;
-      } else {
-        users.add({
-          'name': userName,
-          'email': cleanEmail,
-          'password': password.trim(),
-          if (userId.isNotEmpty) 'id': userId,
-        });
-      }
-      await SharedPrefUtil.setJsonList(_keyRegisteredUsers, users);
+      await _upsertLocalUserProfileCache(
+        email: (userMap['email'] as String?) ?? email,
+        name: userName,
+        id: userId,
+      );
 
       return userMap;
-    }
-
-    // Fallback to local registered users cache (for unit tests / offline support)
-    final localUser = await getUserByEmail(email);
-    if (localUser != null && localUser['password'] == password) {
-      return localUser;
     }
 
     return null;
@@ -523,26 +612,11 @@ class PrefService {
       return result;
     }
 
-    if (result['message'] == 'Invalid POST action') {
-      return {
-        'success': false,
-        'isLegacyBackend': true,
-        'message': 'Invalid POST action',
-      };
-    }
-
-    if (result['message'] != null &&
-        result['message'].toString().isNotEmpty &&
-        result['message'] != 'Unexpected server response' &&
-        result['message'] != 'Empty response from server') {
-      return result;
-    }
-
-    // Local/offline test support fallback
-    if (await isEmailRegistered(cleanEmail)) {
-      return {'success': false, 'message': 'Email is already registered'};
-    }
-    return {'success': true, 'message': 'Signup OTP sent successfully'};
+    final msg = (result['message'] ?? '').toString().trim();
+    return {
+      'success': false,
+      'message': msg.isNotEmpty ? msg : 'Failed to send verification code.',
+    };
   }
 
   /// Send Login OTP via Google Apps Script
@@ -557,27 +631,11 @@ class PrefService {
       return result;
     }
 
-    if (result['message'] == 'Invalid POST action') {
-      return {
-        'success': false,
-        'isLegacyBackend': true,
-        'message': 'Invalid POST action',
-      };
-    }
-
-    if (result['message'] != null &&
-        result['message'].toString().isNotEmpty &&
-        result['message'] != 'Unexpected server response' &&
-        result['message'] != 'Empty response from server') {
-      return result;
-    }
-
-    // Local/offline test support fallback
-    final localUser = await getUserByEmail(cleanEmail);
-    if (localUser != null) {
-      return {'success': true, 'message': 'Login OTP sent successfully'};
-    }
-    return {'success': false, 'message': 'User not found'};
+    final msg = (result['message'] ?? '').toString().trim();
+    return {
+      'success': false,
+      'message': msg.isNotEmpty ? msg : 'Failed to send login verification code.',
+    };
   }
 
   /// Send Password Reset OTP via Google Apps Script
@@ -592,27 +650,11 @@ class PrefService {
       return result;
     }
 
-    if (result['message'] == 'Invalid POST action') {
-      return {
-        'success': true,
-        'isLegacyBackend': true,
-        'message': 'Password reset verification code ready',
-      };
-    }
-
-    if (result['message'] != null &&
-        result['message'].toString().isNotEmpty &&
-        result['message'] != 'Unexpected server response' &&
-        result['message'] != 'Empty response from server') {
-      return result;
-    }
-
-    // Local/offline test support fallback
-    final localUser = await getUserByEmail(cleanEmail);
-    if (localUser != null) {
-      return {'success': true, 'message': 'Password reset OTP sent successfully'};
-    }
-    return {'success': false, 'message': 'Email is not registered'};
+    final msg = (result['message'] ?? '').toString().trim();
+    return {
+      'success': false,
+      'message': msg.isNotEmpty ? msg : 'Failed to send password reset code.',
+    };
   }
 
   /// Verify 6-digit OTP via Google Apps Script
@@ -636,30 +678,29 @@ class PrefService {
       return result;
     }
 
-    if (result['message'] == 'Invalid POST action') {
-      if (cleanOtp.length == 6) {
-        return {'success': true, 'message': 'OTP verified successfully'};
-      }
-    }
-
-    if (result['message'] != null &&
-        result['message'].toString().isNotEmpty &&
-        result['message'] != 'Unexpected server response' &&
-        result['message'] != 'Empty response from server') {
-      return result;
-    }
-
-    // Local/offline test support fallback:
-    // If entered OTP is 6 digits and not a deliberate wrong test code (like '000000')
-    if (cleanOtp.length == 6 && cleanOtp != '000000' && cleanOtp != '999999') {
-      return {'success': true, 'message': 'OTP verified successfully'};
-    }
-    return {'success': false, 'message': 'Invalid or expired OTP'};
+    final msg = (result['message'] ?? '').toString().trim();
+    return {
+      'success': false,
+      'message': (msg.isNotEmpty && msg != 'Invalid POST action')
+          ? msg
+          : 'Invalid or expired OTP',
+    };
   }
 
-  // Get all registered users (local cache if any)
+  // Get all registered users (non-sensitive profile cache only, passwords stripped)
   static Future<List<Map<String, dynamic>>> getRegisteredUsers() async {
-    return SharedPrefUtil.getJsonList(_keyRegisteredUsers);
+    final users = SharedPrefUtil.getJsonList(_keyRegisteredUsers);
+    bool stripped = false;
+    for (final user in users) {
+      if (user.containsKey('password')) {
+        user.remove('password');
+        stripped = true;
+      }
+    }
+    if (stripped) {
+      await SharedPrefUtil.setJsonList(_keyRegisteredUsers, users);
+    }
+    return users;
   }
 
   // Check if an email is already registered locally
@@ -687,12 +728,16 @@ class PrefService {
     required String email,
     String? name,
     String? userId,
+    String? token,
   }) async {
     final cleanEmail = email.trim();
     await SharedPrefUtil.setBool(_keyIsLoggedIn, true);
     await SharedPrefUtil.setString(_keyUserEmail, cleanEmail);
     if (name != null && name.isNotEmpty) {
       await SharedPrefUtil.setString(_keyUserName, name);
+    }
+    if (token != null && token.trim().isNotEmpty) {
+      await setSessionToken(token.trim());
     }
     if (userId != null && userId.trim().isNotEmpty && !userId.contains('@')) {
       await SharedPrefUtil.setString(_keyUserId, userId.trim());
@@ -779,11 +824,20 @@ class PrefService {
     } catch (e) {
       debugPrint('DEBUG: [Logout] Sync before logout failed: $e');
     }
-    await clearPendingCompletions();
+    final token = await getSessionToken();
+    if (token != null && token.isNotEmpty) {
+      try {
+        await _postToAppsScript({
+          'action': 'logout',
+          'token': token,
+        }).timeout(const Duration(seconds: 2));
+      } catch (_) {}
+    }
     await NotificationService.cancelAll();
     await OneSignalService.logout();
     await clearAllCachedReminders();
     await HistoryService.clearHistoryOnLogout();
+    await SharedPrefUtil.remove(_keySessionToken);
     await SharedPrefUtil.remove(_keyIsLoggedIn);
     await SharedPrefUtil.remove(_keyUserName);
     await SharedPrefUtil.remove(_keyUserEmail);
@@ -888,7 +942,6 @@ class PrefService {
       users.add({
         'name': cleanName,
         'email': targetEmail,
-        'password': '',
         if (profileImagePath != null && profileImagePath.isNotEmpty)
           'profileImagePath': profileImagePath,
       });
@@ -898,9 +951,11 @@ class PrefService {
     // Try posting to Apps Script in background (best effort)
     try {
       final userId = await getUserId();
+      final token = await getSessionToken();
       _postToAppsScript({
         'action': 'updateProfile',
         'userId': userId,
+        if (token != null && token.isNotEmpty) 'token': token,
         'name': cleanName,
         'email': targetEmail,
       });
@@ -938,11 +993,14 @@ class PrefService {
       return {'success': false, 'message': 'New password must be different from current password'};
     }
 
+    final token = await getSessionToken();
+
     // Send update request to backend API (Google Apps Script)
     final payload = {
       'action': 'changePassword',
       if (cleanUserId.isNotEmpty) 'userId': cleanUserId,
       if (cleanEmail.isNotEmpty) 'email': cleanEmail,
+      if (token != null && token.isNotEmpty) 'token': token,
       'currentPassword': cleanCurrent,
       'newPassword': cleanNew,
     };
@@ -950,83 +1008,24 @@ class PrefService {
     final result = await _postToAppsScript(payload);
 
     if (result['success'] == true) {
-      // Keep local registered users cache in sync with the new password
-      final users = await getRegisteredUsers();
-      int userIndex = -1;
-      for (int i = 0; i < users.length; i++) {
-        final uEmail = (users[i]['email'] as String? ?? '').trim().toLowerCase();
-        final uId = (users[i]['id'] as String? ?? '').trim();
-        if ((cleanUserId.isNotEmpty && uId == cleanUserId) ||
-            (cleanEmail.isNotEmpty && uEmail == cleanEmail)) {
-          userIndex = i;
-          break;
-        }
-      }
-
-      if (userIndex != -1) {
-        users[userIndex]['password'] = cleanNew;
-      } else {
-        users.add({
-          'name': await getUserName() ?? 'User',
-          'email': cleanEmail,
-          if (cleanUserId.isNotEmpty) 'id': cleanUserId,
-          'password': cleanNew,
-        });
-      }
-      await SharedPrefUtil.setJsonList(_keyRegisteredUsers, users);
-
       return {
         'success': true,
         'message': result['message'] as String? ?? 'Password updated successfully.',
       };
     }
 
-    // Handle backend rejection or offline fallback
     final serverMsg = (result['message'] as String? ?? '').trim();
-    final isExplicitError = serverMsg.isNotEmpty &&
-        serverMsg != 'Network error. Please check your internet connection.' &&
-        serverMsg != 'Empty response received from server' &&
-        serverMsg != 'Empty response from server' &&
-        serverMsg != 'Unexpected server response';
-
-    if (isExplicitError) {
-      // Backend explicitly responded with failure (e.g. Current password is incorrect, User not found)
+    if (serverMsg.isNotEmpty) {
       return {
         'success': false,
         'message': serverMsg.endsWith('.') ? serverMsg : '$serverMsg.',
+        if (result['unauthorized'] == true) 'unauthorized': true,
       };
-    }
-
-    // Fallback for offline mode or unit test environment without network
-    final users = await getRegisteredUsers();
-    int userIndex = -1;
-    for (int i = 0; i < users.length; i++) {
-      final uEmail = (users[i]['email'] as String? ?? '').trim().toLowerCase();
-      final uId = (users[i]['id'] as String? ?? '').trim();
-      if ((cleanUserId.isNotEmpty && uId == cleanUserId) ||
-          (cleanEmail.isNotEmpty && uEmail == cleanEmail)) {
-        userIndex = i;
-        break;
-      }
-    }
-
-    if (userIndex != -1) {
-      final storedPassword = (users[userIndex]['password'] as String? ?? '').trim();
-      if (storedPassword.isNotEmpty) {
-        if (storedPassword != cleanCurrent) {
-          return {'success': false, 'message': 'Current password is incorrect.'};
-        }
-        users[userIndex]['password'] = cleanNew;
-        await SharedPrefUtil.setJsonList(_keyRegisteredUsers, users);
-        return {'success': true, 'message': 'Password updated successfully.'};
-      }
     }
 
     return {
       'success': false,
-      'message': serverMsg.isNotEmpty
-          ? serverMsg
-          : 'Network error. Please check your internet connection.',
+      'message': 'Network error. Please check your internet connection.',
     };
   }
 
@@ -1034,42 +1033,32 @@ class PrefService {
   static Future<Map<String, dynamic>> resetPassword({
     required String email,
     required String newPassword,
+    String? otp,
+    String? resetToken,
   }) async {
     final cleanEmail = email.trim().toLowerCase();
-    final users = await getRegisteredUsers();
-    int userIndex = -1;
+    final result = await _postToAppsScript({
+      'action': 'resetPassword',
+      'email': cleanEmail,
+      'newPassword': newPassword,
+      if (otp != null && otp.trim().isNotEmpty) 'otp': otp.trim(),
+      if (resetToken != null && resetToken.trim().isNotEmpty)
+        'resetToken': resetToken.trim(),
+    });
 
-    for (int i = 0; i < users.length; i++) {
-      final uEmail = (users[i]['email'] as String? ?? '').trim().toLowerCase();
-      if (uEmail == cleanEmail) {
-        userIndex = i;
-        break;
-      }
+    if (result['success'] == true) {
+      return {
+        'success': true,
+        'message':
+            result['message'] as String? ?? 'Password reset successfully.',
+      };
     }
 
-    if (userIndex != -1) {
-      users[userIndex]['password'] = newPassword;
-      await SharedPrefUtil.setJsonList(_keyRegisteredUsers, users);
-    } else {
-      // Add or update entry for offline support
-      users.add({
-        'name': 'User',
-        'email': cleanEmail,
-        'password': newPassword,
-      });
-      await SharedPrefUtil.setJsonList(_keyRegisteredUsers, users);
-    }
-
-    // Remote sync
-    try {
-      _postToAppsScript({
-        'action': 'resetPassword',
-        'email': cleanEmail,
-        'newPassword': newPassword,
-      });
-    } catch (_) {}
-
-    return {'success': true, 'message': 'Password reset successfully.'};
+    final msg = (result['message'] ?? '').toString().trim();
+    return {
+      'success': false,
+      'message': msg.isNotEmpty ? msg : 'Failed to reset password.',
+    };
   }
 
   // ===========================================================================

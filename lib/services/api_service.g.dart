@@ -42,11 +42,12 @@ class _ApiService implements ApiService {
   }
 
   @override
-  Future<dynamic> getReminders(String action, String userId) async {
+  Future<dynamic> getReminders(String action, String userId, {String? token}) async {
     final _extra = <String, dynamic>{};
     final queryParameters = <String, dynamic>{
       r'action': action,
       r'userId': userId,
+      if (token != null && token.isNotEmpty) r'token': token,
     };
     final _headers = <String, dynamic>{};
     const Map<String, dynamic>? _data = null;

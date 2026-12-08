@@ -8,7 +8,7 @@ class SharedPrefUtil {
 
   /// Call this during app startup (e.g. in `main.dart`) to enable synchronous getters.
   static Future<SharedPreferences> init() async {
-    _prefs ??= await SharedPreferences.getInstance();
+    _prefs = await SharedPreferences.getInstance();
     return _prefs!;
   }
 

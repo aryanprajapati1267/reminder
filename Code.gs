@@ -39,18 +39,25 @@ var SPREADSHEET_ID = ""; // Leave blank if this script is container-bound to the
 var USERS_SHEET = "Users";
 var REMINDERS_SHEET = "Reminders";
 var OTP_SHEET = "OTP";
+var SESSIONS_SHEET = "Sessions";
 var NOTIFICATION_LOG_SHEET = "NotificationLog";
 var DEFAULT_TIMEZONE = "Asia/Kolkata";
 var DEFAULT_ONESIGNAL_APP_ID = "8eaf2597-8ab0-4cc4-9a2b-ac8040d1a021";
 var OTP_EXPIRATION_MINUTES = 5;
+var SESSION_EXPIRATION_DAYS = 30;
+var EMAIL_SENDER_NAME = "Smart Reminder";
+var EMAIL_TAGLINE = "Never miss what matters";
+var EMAIL_REPLY_TO = ""; // Optional support reply-to address
+var SEND_WELCOME_EMAIL = true;
+var SEND_LOGIN_NOTIFICATION_EMAIL = true;
 
 /**
  * Run this function once from the Apps Script editor to authorize email permissions:
  * Select 'authorizeMailApp' in the function dropdown and click 'Run'.
  */
 function authorizeMailApp() {
-  MailApp.getRemainingDailyQuota();
-  return "MailApp authorization successful";
+  var remaining = MailApp.getRemainingDailyQuota();
+  return "MailApp authorization successful (remaining daily quota: " + remaining + ")";
 }
 
 /**
@@ -151,15 +158,19 @@ function verifyPassword(enteredPassword, storedPassword) {
   if (parts.length === 2) {
     var salt = parts[0];
     var expectedHash = parts[1];
-    var computedHash = computeHashWithSalt(entered.trim(), salt);
-    if (computedHash.toLowerCase() === expectedHash.toLowerCase()) {
+    var computedExact = computeHashWithSalt(entered, salt);
+    var computedTrimmed = computeHashWithSalt(entered.trim(), salt);
+    if (computedExact.toLowerCase() === expectedHash.toLowerCase() ||
+        computedTrimmed.toLowerCase() === expectedHash.toLowerCase()) {
       return true;
     }
   } else if (parts.length === 3 && parts[0].toLowerCase() === "sha256") {
     var salt = parts[1];
     var expectedHash = parts[2];
-    var computedHash = computeHashWithSalt(entered.trim(), salt);
-    if (computedHash.toLowerCase() === expectedHash.toLowerCase()) {
+    var computedExact = computeHashWithSalt(entered, salt);
+    var computedTrimmed = computeHashWithSalt(entered.trim(), salt);
+    if (computedExact.toLowerCase() === expectedHash.toLowerCase() ||
+        computedTrimmed.toLowerCase() === expectedHash.toLowerCase()) {
       return true;
     }
   }
@@ -170,15 +181,157 @@ function verifyPassword(enteredPassword, storedPassword) {
 function computeHashWithSalt(password, salt) {
   var raw = salt + password;
   var digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, raw, Utilities.Charset.UTF_8);
-  var hash = "";
-  for (var i = 0; i < digest.length; i++) {
-    var byteVal = digest[i];
+  return bytesToHex(digest);
+}
+
+function bytesToHex(bytes) {
+  var hex = "";
+  for (var i = 0; i < bytes.length; i++) {
+    var byteVal = bytes[i];
     if (byteVal < 0) byteVal += 256;
     var byteHex = byteVal.toString(16);
     if (byteHex.length === 1) byteHex = "0" + byteHex;
-    hash += byteHex;
+    hex += byteHex;
   }
-  return hash;
+  return hex;
+}
+
+function sha256Hex(input) {
+  var digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, (input || "").toString(), Utilities.Charset.UTF_8);
+  return bytesToHex(digest);
+}
+
+function generateOpaqueToken() {
+  var part1 = sha256Hex(Utilities.getUuid() + ":" + new Date().getTime() + ":" + Math.random());
+  var part2 = sha256Hex(Utilities.getUuid() + ":" + Math.random() + ":" + new Date().getTime());
+  return part1 + part2;
+}
+
+function hashPassword(password) {
+  var salt = sha256Hex(Utilities.getUuid() + ":" + new Date().getTime() + ":" + Math.random()).substring(0, 16);
+  var hash = computeHashWithSalt((password || "").toString(), salt);
+  return salt + ":" + hash;
+}
+
+function getSessionsSheet(ss) {
+  if (!ss) ss = getSpreadsheet();
+  var sheet = ss.getSheetByName(SESSIONS_SHEET);
+  if (!sheet) {
+    sheet = ss.insertSheet(SESSIONS_SHEET);
+    sheet.appendRow(["tokenHash", "userId", "email", "expiresAt", "createdAt", "revoked"]);
+  }
+  return sheet;
+}
+
+function issueSessionToken(ss, userId, email) {
+  if (!ss) ss = getSpreadsheet();
+  var sheet = getSessionsSheet(ss);
+  var rawToken = generateOpaqueToken();
+  var tokenHash = sha256Hex(rawToken);
+  var now = new Date();
+  var expiresAt = new Date(now.getTime() + SESSION_EXPIRATION_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  sheet.appendRow([
+    tokenHash,
+    userId.toString().trim(),
+    (email || "").toString().trim().toLowerCase(),
+    expiresAt,
+    now.toISOString(),
+    "FALSE"
+  ]);
+  return rawToken;
+}
+
+function requireValidSession(ss, payloadOrParams) {
+  var token = (payloadOrParams && (payloadOrParams.token || payloadOrParams.sessionToken) || "").toString().trim();
+  if (!token) {
+    return {
+      ok: false,
+      unauthorized: true,
+      message: "Unauthorized: valid session token required"
+    };
+  }
+
+  var tokenHash = sha256Hex(token);
+  var sessionsSheet = ss.getSheetByName(SESSIONS_SHEET);
+  if (!sessionsSheet || sessionsSheet.getLastRow() <= 1) {
+    return {
+      ok: false,
+      unauthorized: true,
+      message: "Session expired or invalid. Please login again."
+    };
+  }
+
+  var rows = sessionsSheet.getRange(2, 1, sessionsSheet.getLastRow() - 1, 6).getValues();
+  var nowTime = new Date().getTime();
+  for (var i = rows.length - 1; i >= 0; i--) {
+    var rowHash = (rows[i][0] || "").toString().trim();
+    if (rowHash === tokenHash) {
+      var sessionUserId = (rows[i][1] || "").toString().trim();
+      var sessionEmail = (rows[i][2] || "").toString().trim().toLowerCase();
+      var expiresAtMs = new Date(rows[i][3]).getTime();
+      var revoked = (rows[i][5] || "").toString().trim().toUpperCase() === "TRUE";
+
+      if (revoked || isNaN(expiresAtMs) || nowTime > expiresAtMs || !sessionUserId) {
+        return {
+          ok: false,
+          unauthorized: true,
+          message: "Session expired or invalid. Please login again."
+        };
+      }
+
+      var explicitUserId = (payloadOrParams.userId || payloadOrParams.UserID || "").toString().trim();
+      if (explicitUserId && explicitUserId !== sessionUserId) {
+        return {
+          ok: false,
+          unauthorized: true,
+          message: "Unauthorized: userId does not match active session"
+        };
+      }
+
+      return {
+        ok: true,
+        tokenHash: tokenHash,
+        userId: sessionUserId,
+        email: sessionEmail
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    unauthorized: true,
+    message: "Session expired or invalid. Please login again."
+  };
+}
+
+function revokeSessionToken(ss, token) {
+  if (!token) return false;
+  var tokenHash = sha256Hex(token.toString().trim());
+  var sheet = ss.getSheetByName(SESSIONS_SHEET);
+  if (!sheet || sheet.getLastRow() <= 1) return false;
+  var rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, 6).getValues();
+  var revokedAny = false;
+  for (var i = 0; i < rows.length; i++) {
+    if ((rows[i][0] || "").toString().trim() === tokenHash) {
+      sheet.getRange(i + 2, 6).setValue("TRUE");
+      revokedAny = true;
+    }
+  }
+  return revokedAny;
+}
+
+function revokeUserSessions(ss, userId, exceptTokenHash) {
+  if (!userId) return;
+  var sheet = ss.getSheetByName(SESSIONS_SHEET);
+  if (!sheet || sheet.getLastRow() <= 1) return;
+  var rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, 6).getValues();
+  for (var i = 0; i < rows.length; i++) {
+    var rowHash = (rows[i][0] || "").toString().trim();
+    var rowUid = (rows[i][1] || "").toString().trim();
+    if (rowUid === userId && (!exceptTokenHash || rowHash !== exceptTokenHash)) {
+      sheet.getRange(i + 2, 6).setValue("TRUE");
+    }
+  }
 }
 
 /**
@@ -276,6 +429,9 @@ function doPost(e) {
       case "login":
         return handleLogin(data);
 
+      case "logout":
+        return handleLogout(data);
+
       case "getUser":
         return handleGetUser(data);
 
@@ -353,15 +509,16 @@ function handleSignup(data) {
 
     var cleanEmail = email.toLowerCase();
     var ss = getSpreadsheet();
-    var sheet = ss.getSheetByName(USERS_SHEET);
+    var sheet = getUserSheet(ss);
     if (!sheet) {
       sheet = ss.insertSheet(USERS_SHEET);
       sheet.appendRow(["id", "name", "email", "password", "createdAt"]);
     }
 
+    var cols = getUserColumnIndices(sheet);
     var lastRow = sheet.getLastRow();
     if (lastRow > 1) {
-      var emailValues = sheet.getRange(2, 3, lastRow - 1, 1).getValues();
+      var emailValues = sheet.getRange(2, cols.email, lastRow - 1, 1).getValues();
       for (var i = 0; i < emailValues.length; i++) {
         if (emailValues[i][0].toString().trim().toLowerCase() === cleanEmail) {
           return jsonResponse({
@@ -372,22 +529,24 @@ function handleSignup(data) {
       }
     }
 
-    // Check OTP verification state if an OTP signup flow was initiated
+    // Require a verified, unexpired signup OTP record
     var otpSheet = ss.getSheetByName(OTP_SHEET);
-    var hasOtpRecord = false;
     var isOtpVerified = false;
     var verifiedOtpRowIndex = -1;
+    var nowTime = new Date().getTime();
 
     if (otpSheet && otpSheet.getLastRow() > 1) {
-      var otpData = otpSheet.getRange(2, 1, otpSheet.getLastRow() - 1, 7).getValues();
+      var otpCols = Math.max(otpSheet.getLastColumn(), 7);
+      var otpData = otpSheet.getRange(2, 1, otpSheet.getLastRow() - 1, otpCols).getValues();
       for (var k = otpData.length - 1; k >= 0; k--) {
         var oEmail = (otpData[k][1] || "").toString().trim().toLowerCase();
         var oPurpose = (otpData[k][3] || "").toString().trim().toLowerCase();
+        var oExpiresAt = new Date(otpData[k][4]).getTime();
         var oVerified = (otpData[k][5] || "").toString().trim().toUpperCase();
 
         if (oEmail === cleanEmail && oPurpose === "signup") {
-          hasOtpRecord = true;
-          if (oVerified === "TRUE") {
+          var maxValidTime = oExpiresAt + (10 * 60 * 1000);
+          if (oVerified === "TRUE" && !isNaN(oExpiresAt) && nowTime <= maxValidTime) {
             isOtpVerified = true;
             verifiedOtpRowIndex = k + 2;
           }
@@ -396,8 +555,7 @@ function handleSignup(data) {
       }
     }
 
-    // If an OTP record was generated for signup, it must be verified before user creation
-    if (hasOtpRecord && !isOtpVerified) {
+    if (!isOtpVerified) {
       return jsonResponse({
         success: false,
         message: "Email verification required. Please verify OTP first."
@@ -405,20 +563,34 @@ function handleSignup(data) {
     }
 
     // Consume the verified OTP record so it cannot be reused
-    if (isOtpVerified && verifiedOtpRowIndex > 0 && otpSheet) {
+    if (verifiedOtpRowIndex > 0 && otpSheet) {
       otpSheet.getRange(verifiedOtpRowIndex, 6).setValue("CONSUMED");
     }
 
     // Generate unique UserID: USR-TIMESTAMP
-    var userId = (data.id || data.userId || "").toString().trim();
-    if (!userId) {
-      userId = "USR-" + new Date().getTime();
-    }
-
+    var userId = "USR-" + new Date().getTime();
     var createdAt = new Date().toISOString();
+    var hashedPassword = hashPassword(password);
 
-    // Column mapping: A = id, B = name, C = email, D = password, E = createdAt
-    sheet.appendRow([userId, name, email, password, createdAt]);
+    var numCols = Math.max(cols.id, cols.name, cols.email, cols.password, cols.createdAt, sheet.getLastColumn());
+    var newRow = [];
+    for (var c = 0; c < numCols; c++) {
+      newRow.push("");
+    }
+    newRow[cols.id - 1] = userId;
+    newRow[cols.name - 1] = name;
+    newRow[cols.email - 1] = email;
+    newRow[cols.password - 1] = hashedPassword;
+    newRow[cols.createdAt - 1] = createdAt;
+    sheet.appendRow(newRow);
+
+    if (SEND_WELCOME_EMAIL) {
+      try {
+        sendAccountCreatedEmail(email, name, userId);
+      } catch (mailErr) {
+        Logger.log("[EMAIL] Welcome email skipped for " + email + ": " + mailErr.toString());
+      }
+    }
 
     return jsonResponse({
       success: true,
@@ -481,14 +653,28 @@ function handleLogin(data) {
     var rowPassword = (row[cols.password - 1] || "").toString();
 
     if (rowEmail === email && verifyPassword(password, rowPassword)) {
+      var uid = (row[cols.id - 1] || "").toString().trim();
+      var uName = (row[cols.name - 1] || "").toString().trim();
+      var uRawEmail = (row[cols.email - 1] || "").toString().trim();
+      var sessionToken = issueSessionToken(ss, uid, rowEmail);
+
+      if (SEND_LOGIN_NOTIFICATION_EMAIL) {
+        try {
+          sendLoginAlertEmail(uRawEmail || rowEmail, uName, new Date());
+        } catch (mailErr) {
+          Logger.log("[EMAIL] Login alert email skipped for " + rowEmail + ": " + mailErr.toString());
+        }
+      }
+
       return jsonResponse({
         success: true,
         message: "Login successful",
         otpRequired: true,
+        token: sessionToken,
         user: {
-          id: (row[cols.id - 1] || "").toString(),
-          name: (row[cols.name - 1] || "").toString(),
-          email: (row[cols.email - 1] || "").toString()
+          id: uid,
+          name: uName,
+          email: uRawEmail
         }
       });
     }
@@ -501,22 +687,56 @@ function handleLogin(data) {
 }
 
 /**
- * GET USER
- * Retrieve user details by UserID (or email as fallback)
+ * LOGOUT
+ * Revokes the current session token server-side.
  */
-function handleGetUser(params) {
-  var userId = (params.userId || params.id || "").toString().trim();
-  var email = (params.email || "").toString().trim().toLowerCase();
-
-  if (!userId && !email) {
+function handleLogout(data) {
+  var lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+    var ss = getSpreadsheet();
+    var token = (data.token || data.sessionToken || "").toString().trim();
+    revokeSessionToken(ss, token);
+    return jsonResponse({
+      success: true,
+      message: "Logged out successfully"
+    });
+  } catch (err) {
     return jsonResponse({
       success: false,
-      message: "userId or email is required"
+      message: "Logout error: " + err.toString()
+    });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * GET USER
+ * Requires valid session token and strictly returns the authenticated user's profile.
+ */
+function handleGetUser(params) {
+  var ss = getSpreadsheet();
+  var session = requireValidSession(ss, params);
+  if (!session.ok) {
+    return jsonResponse({
+      success: false,
+      unauthorized: true,
+      message: session.message
     });
   }
 
-  var ss = getSpreadsheet();
-  var sheet = ss.getSheetByName(USERS_SHEET);
+  var userId = session.userId;
+  var reqId = (params.id || "").toString().trim();
+  if (reqId && reqId !== userId) {
+    return jsonResponse({
+      success: false,
+      unauthorized: true,
+      message: "Unauthorized: cannot inspect another user"
+    });
+  }
+
+  var sheet = getUserSheet(ss);
   if (!sheet) {
     return jsonResponse({
       success: false,
@@ -532,27 +752,20 @@ function handleGetUser(params) {
     });
   }
 
-  var values = sheet.getRange(2, 1, lastRow - 1, 5).getValues();
+  var cols = getUserColumnIndices(sheet);
+  var maxCol = Math.max(cols.id, cols.name, cols.email, cols.createdAt, sheet.getLastColumn());
+  var values = sheet.getRange(2, 1, lastRow - 1, maxCol).getValues();
   for (var i = 0; i < values.length; i++) {
     var row = values[i];
-    var rowId = (row[0] || "").toString().trim();
-    var rowEmail = (row[2] || "").toString().trim().toLowerCase();
-
-    var isMatch = false;
-    if (userId && rowId === userId) {
-      isMatch = true;
-    } else if (!userId && email && rowEmail === email) {
-      isMatch = true;
-    }
-
-    if (isMatch) {
+    var rowId = (row[cols.id - 1] || "").toString().trim();
+    if (rowId === userId) {
       return jsonResponse({
         success: true,
         user: {
           id: rowId,
-          name: (row[1] || "").toString(),
-          email: (row[2] || "").toString(),
-          createdAt: formatCellString(row[4])
+          name: (row[cols.name - 1] || "").toString(),
+          email: (row[cols.email - 1] || "").toString(),
+          createdAt: formatCellString(row[cols.createdAt - 1])
         }
       });
     }
@@ -566,27 +779,38 @@ function handleGetUser(params) {
 
 /**
  * UPDATE PROFILE
- * Uses UserID to identify the user.
- * Verifies that the new email is not already taken by another UserID.
+ * Requires valid session token and updates strictly the authenticated user's row.
+ * Verifies that any new email is not already taken by another UserID.
  */
 function handleUpdateProfile(data) {
   var lock = LockService.getScriptLock();
   try {
     lock.waitLock(10000);
 
-    var userId = (data.userId || data.id || "").toString().trim();
-    if (!userId) {
+    var ss = getSpreadsheet();
+    var session = requireValidSession(ss, data);
+    if (!session.ok) {
       return jsonResponse({
         success: false,
-        message: "userId is required to update profile"
+        unauthorized: true,
+        message: session.message
+      });
+    }
+
+    var userId = session.userId;
+    var reqId = (data.id || "").toString().trim();
+    if (reqId && reqId !== userId) {
+      return jsonResponse({
+        success: false,
+        unauthorized: true,
+        message: "Unauthorized: cannot update another user's profile"
       });
     }
 
     var newName = (data.name !== undefined) ? data.name.toString().trim() : null;
     var newEmail = (data.email !== undefined) ? data.email.toString().trim() : null;
 
-    var ss = getSpreadsheet();
-    var sheet = ss.getSheetByName(USERS_SHEET);
+    var sheet = getUserSheet(ss);
     if (!sheet) {
       return jsonResponse({
         success: false,
@@ -602,11 +826,13 @@ function handleUpdateProfile(data) {
       });
     }
 
-    var values = sheet.getRange(2, 1, lastRow - 1, 5).getValues();
+    var cols = getUserColumnIndices(sheet);
+    var maxCol = Math.max(cols.id, cols.name, cols.email, cols.createdAt, sheet.getLastColumn());
+    var values = sheet.getRange(2, 1, lastRow - 1, maxCol).getValues();
     var userRowIndex = -1;
 
     for (var i = 0; i < values.length; i++) {
-      var rowId = (values[i][0] || "").toString().trim();
+      var rowId = (values[i][cols.id - 1] || "").toString().trim();
       if (rowId === userId) {
         userRowIndex = i;
         break;
@@ -625,7 +851,7 @@ function handleUpdateProfile(data) {
       var cleanNewEmail = newEmail.toLowerCase();
       for (var j = 0; j < values.length; j++) {
         if (j !== userRowIndex) {
-          var otherEmail = (values[j][2] || "").toString().trim().toLowerCase();
+          var otherEmail = (values[j][cols.email - 1] || "").toString().trim().toLowerCase();
           if (otherEmail === cleanNewEmail) {
             return jsonResponse({
               success: false,
@@ -637,14 +863,14 @@ function handleUpdateProfile(data) {
     }
 
     var targetSheetRow = userRowIndex + 2;
-    var finalName = (newName !== null) ? newName : (values[userRowIndex][1] || "").toString();
-    var finalEmail = (newEmail !== null) ? newEmail : (values[userRowIndex][2] || "").toString();
+    var finalName = (newName !== null) ? newName : (values[userRowIndex][cols.name - 1] || "").toString();
+    var finalEmail = (newEmail !== null) ? newEmail : (values[userRowIndex][cols.email - 1] || "").toString();
 
     if (newName !== null) {
-      sheet.getRange(targetSheetRow, 2).setValue(finalName);
+      sheet.getRange(targetSheetRow, cols.name).setValue(finalName);
     }
     if (newEmail !== null) {
-      sheet.getRange(targetSheetRow, 3).setValue(finalEmail);
+      sheet.getRange(targetSheetRow, cols.email).setValue(finalEmail);
     }
 
     return jsonResponse({
@@ -668,24 +894,33 @@ function handleUpdateProfile(data) {
 
 /**
  * CHANGE PASSWORD
- * Uses UserID (or email as fallback) to identify the user.
- * Requires: currentPassword and newPassword.
- * Verifies currentPassword before changing.
+ * Requires valid session token, currentPassword, and newPassword.
+ * Verifies currentPassword before hashing and saving newPassword.
  */
 function handleChangePassword(data) {
   var lock = LockService.getScriptLock();
   try {
     lock.waitLock(10000);
 
-    var userId = (data.userId || data.id || "").toString().trim();
+    var ss = getSpreadsheet();
+    var session = requireValidSession(ss, data);
+    if (!session.ok) {
+      return jsonResponse({
+        success: false,
+        unauthorized: true,
+        message: session.message
+      });
+    }
+
+    var userId = session.userId;
     var email = (data.email || "").toString().trim().toLowerCase();
     var currentPassword = (data.currentPassword || "").toString();
     var newPassword = (data.newPassword || "").toString();
 
-    if ((!userId && !email) || !currentPassword || !newPassword) {
+    if (!currentPassword || !newPassword) {
       return jsonResponse({
         success: false,
-        message: "userId (or email), currentPassword, and newPassword are required"
+        message: "currentPassword and newPassword are required"
       });
     }
 
@@ -706,7 +941,6 @@ function handleChangePassword(data) {
       });
     }
 
-    var ss = getSpreadsheet();
     var sheet = getUserSheet(ss);
     if (!sheet) {
       return jsonResponse({
@@ -733,19 +967,12 @@ function handleChangePassword(data) {
       var rowId = (row[cols.id - 1] || "").toString().trim();
       var rowEmail = (row[cols.email - 1] || "").toString().trim().toLowerCase();
 
-      var isMatch = false;
-      if (userId && rowId === userId) {
+      if (rowId === userId) {
         if (email && rowEmail && rowEmail !== email) {
-          isMatch = false;
+          userRowIndex = -1;
         } else {
-          isMatch = true;
+          userRowIndex = i;
         }
-      } else if (!userId && email && rowEmail === email) {
-        isMatch = true;
-      }
-
-      if (isMatch) {
-        userRowIndex = i;
         break;
       }
     }
@@ -766,7 +993,10 @@ function handleChangePassword(data) {
     }
 
     var targetSheetRow = userRowIndex + 2;
-    sheet.getRange(targetSheetRow, cols.password).setValue(cleanNewPassword);
+    sheet.getRange(targetSheetRow, cols.password).setValue(hashPassword(cleanNewPassword));
+
+    // Revoke other sessions while preserving the current session
+    revokeUserSessions(ss, userId, session.tokenHash);
 
     return jsonResponse({
       success: true,
@@ -784,9 +1014,9 @@ function handleChangePassword(data) {
 
 /**
  * RESET PASSWORD (FORGOT PASSWORD FLOW)
- * Requires: email and newPassword.
- * Strictly verifies that a valid OTP was verified on the server for this email with purpose 'reset'.
- * Consumes the verified OTP so it cannot be reused.
+ * Requires: email, newPassword, and a server-issued single-use resetToken (from verified OTP).
+ * Strictly verifies that the OTP was verified on the server, matches resetToken (and otp if given),
+ * and consumes the OTP record before updating the password hash.
  */
 function handleResetPassword(data) {
   var lock = LockService.getScriptLock();
@@ -795,16 +1025,24 @@ function handleResetPassword(data) {
 
     var email = (data.email || "").toString().trim().toLowerCase();
     var newPassword = (data.newPassword || "").toString();
+    var resetToken = (data.resetToken || "").toString().trim();
 
-    if (!email || !newPassword) {
+    if (!email || !newPassword || !resetToken) {
       return jsonResponse({
         success: false,
-        message: "email and newPassword are required"
+        message: "email, resetToken, and newPassword are required"
+      });
+    }
+
+    if (newPassword.trim().length < 6) {
+      return jsonResponse({
+        success: false,
+        message: "Password must be at least 6 characters"
       });
     }
 
     var ss = getSpreadsheet();
-    var sheet = ss.getSheetByName(USERS_SHEET);
+    var sheet = getUserSheet(ss);
     if (!sheet) {
       return jsonResponse({
         success: false,
@@ -820,13 +1058,17 @@ function handleResetPassword(data) {
       });
     }
 
-    var values = sheet.getRange(2, 1, lastRow - 1, 5).getValues();
+    var cols = getUserColumnIndices(sheet);
+    var maxCol = Math.max(cols.id, cols.email, cols.password, sheet.getLastColumn());
+    var values = sheet.getRange(2, 1, lastRow - 1, maxCol).getValues();
     var userRowIndex = -1;
+    var userId = "";
 
     for (var i = 0; i < values.length; i++) {
-      var rowEmail = (values[i][2] || "").toString().trim().toLowerCase();
+      var rowEmail = (values[i][cols.email - 1] || "").toString().trim().toLowerCase();
       if (rowEmail === email) {
         userRowIndex = i;
+        userId = (values[i][cols.id - 1] || "").toString().trim();
         break;
       }
     }
@@ -838,18 +1080,20 @@ function handleResetPassword(data) {
       });
     }
 
-    // Verify OTP state in the OTP sheet
+    // Verify OTP state & resetToken in the OTP sheet
     var otpSheet = ss.getSheetByName(OTP_SHEET);
-    if (!otpSheet || otpSheet.getLastRow() <= 1) {
+    if (!otpSheet || otpSheet.getLastRow() <= 1 || otpSheet.getLastColumn() < 8) {
       return jsonResponse({
         success: false,
         message: "Password reset requires a verified OTP. Please verify OTP first."
       });
     }
 
-    var otpData = otpSheet.getRange(2, 1, otpSheet.getLastRow() - 1, 7).getValues();
+    var otpCols = Math.min(Math.max(otpSheet.getLastColumn(), 8), otpSheet.getMaxColumns());
+    var otpData = otpSheet.getRange(2, 1, otpSheet.getLastRow() - 1, otpCols).getValues();
     var nowTime = new Date().getTime();
     var verifiedOtpRowIndex = -1;
+    var expectedResetTokenHash = sha256Hex(resetToken);
 
     // Search backwards for the newest reset OTP for this email
     for (var k = otpData.length - 1; k >= 0; k--) {
@@ -858,23 +1102,23 @@ function handleResetPassword(data) {
       var oPurpose = (otpData[k][3] || "").toString().trim().toLowerCase();
       var oExpiresAt = new Date(otpData[k][4]).getTime();
       var oVerified = (otpData[k][5] || "").toString().trim().toUpperCase();
+      var oResetTokenHash = (otpData[k][7] || "").toString().trim();
 
       if (oEmail === email && (oPurpose === "reset" || oPurpose === "forgotpassword")) {
-        // If data.otp is optionally provided, also ensure it matches
         var otpMatch = true;
         if (data.otp && data.otp.toString().trim() !== "") {
           otpMatch = (oOtp === data.otp.toString().trim());
         }
+        var tokenMatch = (oResetTokenHash !== "" && oResetTokenHash === expectedResetTokenHash);
+        var maxValidTime = oExpiresAt + (10 * 60 * 1000);
 
-        // Allow reasonable window for completing password entry (within expiry + 10 minute completion window)
-        var maxValidTime = Math.max(oExpiresAt, oExpiresAt + (10 * 60 * 1000));
-        if (oVerified === "TRUE" && otpMatch && !isNaN(oExpiresAt) && nowTime <= maxValidTime) {
+        if (oVerified === "TRUE" && otpMatch && tokenMatch && !isNaN(oExpiresAt) && nowTime <= maxValidTime) {
           verifiedOtpRowIndex = k + 2;
           break;
         } else {
           return jsonResponse({
             success: false,
-            message: "Password reset requires a verified OTP. Please verify OTP first."
+            message: "Password reset verification expired or invalid. Please request a new code."
           });
         }
       }
@@ -887,12 +1131,18 @@ function handleResetPassword(data) {
       });
     }
 
-    // Update password in Users sheet
+    // Update hashed password in Users sheet
     var targetSheetRow = userRowIndex + 2;
-    sheet.getRange(targetSheetRow, 4).setValue(newPassword);
+    sheet.getRange(targetSheetRow, cols.password).setValue(hashPassword(newPassword));
 
-    // Consume the verified OTP record so it cannot be used again
+    // Consume the verified OTP record and clear its reset token
     otpSheet.getRange(verifiedOtpRowIndex, 6).setValue("CONSUMED");
+    otpSheet.getRange(verifiedOtpRowIndex, 8).setValue("");
+
+    // Revoke all active sessions for this user after password reset
+    if (userId) {
+      revokeUserSessions(ss, userId, null);
+    }
 
     return jsonResponse({
       success: true,
@@ -930,16 +1180,17 @@ function handleResetPassword(data) {
  * values[i][11] = UpdatedAt
  */
 function handleGetReminders(params) {
-  var userId = (params.userId || params.UserID || "").toString().trim();
-
-  if (!userId) {
+  var ss = getSpreadsheet();
+  var session = requireValidSession(ss, params);
+  if (!session.ok) {
     return jsonResponse({
       success: false,
-      message: "userId is required to fetch reminders"
+      unauthorized: true,
+      message: session.message
     });
   }
 
-  var ss = getSpreadsheet();
+  var userId = session.userId;
   var sheet = ss.getSheetByName(REMINDERS_SHEET);
   if (!sheet) {
     return jsonResponse({
@@ -1044,16 +1295,18 @@ function handleAddReminder(data) {
   try {
     lock.waitLock(10000);
 
-    var userId = (data.userId || data.UserID || "").toString().trim();
-    if (!userId) {
+    var ss = getSpreadsheet();
+    var session = requireValidSession(ss, data);
+    if (!session.ok) {
       return jsonResponse({
         success: false,
-        message: "userId is required to add reminder"
+        unauthorized: true,
+        message: session.message
       });
     }
 
-    var ss = getSpreadsheet();
-    var usersSheet = ss.getSheetByName(USERS_SHEET);
+    var userId = session.userId;
+    var usersSheet = getUserSheet(ss);
     if (!usersSheet) {
       return jsonResponse({
         success: false,
@@ -1062,11 +1315,12 @@ function handleAddReminder(data) {
     }
 
     // Verify UserID exists in the Users sheet
+    var cols = getUserColumnIndices(usersSheet);
     var usersLastRow = usersSheet.getLastRow();
     var userExists = false;
 
     if (usersLastRow > 1) {
-      var userIds = usersSheet.getRange(2, 1, usersLastRow - 1, 1).getValues();
+      var userIds = usersSheet.getRange(2, cols.id, usersLastRow - 1, 1).getValues();
       for (var u = 0; u < userIds.length; u++) {
         if ((userIds[u][0] || "").toString().trim() === userId) {
           userExists = true;
@@ -1191,17 +1445,26 @@ function handleUpdateReminder(data) {
   try {
     lock.waitLock(10000);
 
-    var reminderId = (data.id || data.reminderId || data.ReminderID || "").toString().trim();
-    var userId = (data.userId || data.UserID || "").toString().trim();
-
-    if (!reminderId || !userId) {
+    var ss = getSpreadsheet();
+    var session = requireValidSession(ss, data);
+    if (!session.ok) {
       return jsonResponse({
         success: false,
-        message: "Both reminderId and userId are required to update reminder"
+        unauthorized: true,
+        message: session.message
       });
     }
 
-    var ss = getSpreadsheet();
+    var reminderId = (data.id || data.reminderId || data.ReminderID || "").toString().trim();
+    var userId = session.userId;
+
+    if (!reminderId) {
+      return jsonResponse({
+        success: false,
+        message: "reminderId is required to update reminder"
+      });
+    }
+
     var sheet = ss.getSheetByName(REMINDERS_SHEET);
     if (!sheet) {
       return jsonResponse({
@@ -1300,17 +1563,26 @@ function handleDeleteReminder(data) {
   try {
     lock.waitLock(10000);
 
-    var reminderId = (data.id || data.reminderId || data.ReminderID || "").toString().trim();
-    var userId = (data.userId || data.UserID || "").toString().trim();
-
-    if (!reminderId || !userId) {
+    var ss = getSpreadsheet();
+    var session = requireValidSession(ss, data);
+    if (!session.ok) {
       return jsonResponse({
         success: false,
-        message: "Both reminderId and userId are required to delete reminder"
+        unauthorized: true,
+        message: session.message
       });
     }
 
-    var ss = getSpreadsheet();
+    var reminderId = (data.id || data.reminderId || data.ReminderID || "").toString().trim();
+    var userId = session.userId;
+
+    if (!reminderId) {
+      return jsonResponse({
+        success: false,
+        message: "reminderId is required to delete reminder"
+      });
+    }
+
     var sheet = ss.getSheetByName(REMINDERS_SHEET);
     if (!sheet) {
       return jsonResponse({
@@ -1402,60 +1674,401 @@ function generateOtp() {
  * E = expiresAt
  * F = verified
  * G = createdAt
+ * H = resetTokenHash
  */
 function getOtpSheet() {
   var ss = getSpreadsheet();
   var sheet = ss.getSheetByName(OTP_SHEET);
   if (!sheet) {
     sheet = ss.insertSheet(OTP_SHEET);
-    sheet.appendRow(["id", "email", "otp", "purpose", "expiresAt", "verified", "createdAt"]);
+    sheet.appendRow(["id", "email", "otp", "purpose", "expiresAt", "verified", "createdAt", "resetTokenHash"]);
+  } else if (sheet.getLastRow() >= 1 && sheet.getLastColumn() < 8) {
+    sheet.getRange(1, 8).setValue("resetTokenHash");
   }
   return sheet;
 }
 
 /**
- * Sends an OTP email to the recipient using MailApp.
+ * Escapes HTML special characters for safe email rendering.
+ */
+function escapeHtml(str) {
+  return (str || "")
+    .toString()
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/**
+ * Project-wide Gmail/MailApp sender wrapper using Smart Reminder sender branding.
+ */
+function sendProjectEmail(to, subject, textBody, htmlBody) {
+  var quota = MailApp.getRemainingDailyQuota();
+  if (quota < 1) {
+    throw new Error("Daily email quota exceeded. Please try again later.");
+  }
+
+  var mailOptions = {
+    to: to,
+    name: EMAIL_SENDER_NAME,
+    subject: subject,
+    body: textBody,
+    htmlBody: htmlBody
+  };
+
+  if (EMAIL_REPLY_TO && EMAIL_REPLY_TO.trim() !== "") {
+    mailOptions.replyTo = EMAIL_REPLY_TO.trim();
+  }
+
+  MailApp.sendEmail(mailOptions);
+  return true;
+}
+
+/**
+ * Formats a Date in DEFAULT_TIMEZONE cleanly for Gmail notifications.
+ */
+function formatEmailTimestamp(dateObj) {
+  var d = dateObj || new Date();
+  return Utilities.formatDate(d, DEFAULT_TIMEZONE, "EEE, dd MMM yyyy 'at' hh:mm a") + " IST";
+}
+
+/**
+ * Shared Smart Reminder HTML email layout shell.
+ * Designed for Gmail Web, Android, and iOS using the Soft Lavender (#DDD8FF / #EDEBFD)
+ * & Periwinkle Purple (#6C63FF) theme from the Flutter app.
+ */
+function buildProjectEmailHtml(opts) {
+  var preheader = escapeHtml(opts.preheader || "");
+  var pillText = escapeHtml(opts.pillText || "SMART REMINDER");
+  var pillBg = opts.pillBg || "#EDEBFD";
+  var pillColor = opts.pillColor || "#4F46E5";
+  var accentBarColor = opts.accentBarColor || "#6C63FF";
+  var title = escapeHtml(opts.title || "Smart Reminder");
+  var greetingHtml = opts.greetingHtml || "<p style='margin:0 0 10px 0;color:#0F172A;font-size:15px;font-weight:600;'>Hello,</p>";
+  var introHtml = opts.introHtml || "";
+  var mainCardHtml = opts.mainCardHtml || "";
+  var footerNote = escapeHtml(opts.footerNote || "");
+
+  return (
+    "<!DOCTYPE html>" +
+    "<html lang='en'>" +
+    "<body style='margin:0;padding:0;background-color:#F4F5FB;'>" +
+    "<div style='display:none;max-height:0;overflow:hidden;opacity:0;color:transparent;font-size:1px;line-height:1px;'>" + preheader + "</div>" +
+    "<table role='presentation' width='100%' cellpadding='0' cellspacing='0' style='background-color:#F4F5FB;padding:28px 12px;font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,Helvetica,Arial,sans-serif;'>" +
+      "<tr>" +
+        "<td align='center'>" +
+          "<table role='presentation' width='100%' cellpadding='0' cellspacing='0' style='max-width:540px;background-color:#FFFFFF;border:1px solid #E2E8F0;border-radius:20px;overflow:hidden;'>" +
+            "<tr>" +
+              "<td style='height:4px;background-color:" + accentBarColor + ";font-size:0;line-height:0;'>&nbsp;</td>" +
+            "</tr>" +
+            "<tr>" +
+              "<td style='background-color:#EDEBFD;padding:24px 28px 20px 28px;text-align:center;border-bottom:1px solid #DDD8FF;'>" +
+                "<table role='presentation' cellpadding='0' cellspacing='0' style='margin:0 auto 12px auto;'>" +
+                  "<tr>" +
+                    "<td style='width:52px;height:52px;background-color:#DDD8FF;border-radius:16px;text-align:center;vertical-align:middle;border:1px solid #CBC3FF;'>" +
+                      "<span style='display:inline-block;width:28px;height:28px;line-height:28px;background-color:#6C63FF;color:#FFFFFF;border-radius:999px;font-size:15px;font-weight:700;'>&#10003;</span>" +
+                    "</td>" +
+                  "</tr>" +
+                "</table>" +
+                "<div style='font-size:20px;font-weight:700;color:#0F172A;letter-spacing:-0.3px;'>" + escapeHtml(EMAIL_SENDER_NAME) + "</div>" +
+                "<div style='font-size:12px;color:#6B6F8D;margin-top:3px;'>" + escapeHtml(EMAIL_TAGLINE) + "</div>" +
+              "</td>" +
+            "</tr>" +
+            "<tr>" +
+              "<td style='padding:28px;'>" +
+                "<div style='margin-bottom:14px;'>" +
+                  "<span style='display:inline-block;background-color:" + pillBg + ";color:" + pillColor + ";font-size:11px;font-weight:700;letter-spacing:0.8px;padding:5px 12px;border-radius:999px;'>" + pillText + "</span>" +
+                "</div>" +
+                "<h2 style='margin:0 0 12px 0;font-size:21px;line-height:1.3;color:#0F172A;font-weight:700;letter-spacing:-0.2px;'>" + title + "</h2>" +
+                greetingHtml +
+                introHtml +
+                mainCardHtml +
+                "<hr style='border:none;border-top:1px solid #E2E8F0;margin:22px 0 16px 0;' />" +
+                "<p style='margin:0;color:#6B6F8D;font-size:12px;line-height:1.55;'>" + footerNote + "</p>" +
+              "</td>" +
+            "</tr>" +
+          "</table>" +
+          "<p style='margin:14px 0 0 0;color:#6B6F8D;font-size:11px;line-height:1.5;text-align:center;'>" +
+            escapeHtml(EMAIL_SENDER_NAME) + " &bull; " + escapeHtml(EMAIL_TAGLINE) + "<br/>" +
+            "Automated account security notification" +
+          "</p>" +
+        "</td>" +
+      "</tr>" +
+    "</table>" +
+    "</body>" +
+    "</html>"
+  );
+}
+
+/**
+ * Sends a Smart Reminder branded OTP verification email to the recipient.
+ * Matches the app's Soft Lavender (#DDD8FF / #EDEBFD) & Periwinkle Purple (#6C63FF) theme.
  * @param {string} email
  * @param {string} otp
  * @param {string} purpose ('signup', 'login', or 'reset')
+ * @param {string=} recipientName Optional display name for personalized greeting
  */
-function sendOtpEmail(email, otp, purpose) {
-  var subject = "";
+function sendOtpEmail(email, otp, purpose, recipientName) {
   var cleanPurpose = (purpose || "").toString().trim().toLowerCase();
+  var expiryMins = OTP_EXPIRATION_MINUTES;
+
+  var subject = "Smart Reminder - Verification Code";
+  var pillLabel = "ACCOUNT VERIFICATION";
+  var heading = "Verify your email";
+  var introLine = "Use the 6-digit verification code below to continue in Smart Reminder.";
+  var safetyNote = "If you did not request this verification code, you can safely ignore this email.";
 
   if (cleanPurpose === "signup") {
-    subject = "Smart Reminder - Signup Verification Code";
+    subject = "Smart Reminder - Verify Your Email";
+    pillLabel = "EMAIL VERIFICATION";
+    heading = "Confirm your email address";
+    introLine = "Enter this 6-digit code in the Smart Reminder app to verify your email and finish creating your account.";
+    safetyNote = "If you did not sign up for Smart Reminder, you can safely ignore this email.";
   } else if (cleanPurpose === "login") {
     subject = "Smart Reminder - Login Verification Code";
+    pillLabel = "SIGN-IN VERIFICATION";
+    heading = "Verify your sign-in";
+    introLine = "Enter this 6-digit code in Smart Reminder to confirm your sign-in attempt.";
+    safetyNote = "If you did not try to sign in, ignore this code and update your password right away.";
   } else if (cleanPurpose === "reset" || cleanPurpose === "forgotpassword") {
     subject = "Smart Reminder - Password Reset Verification Code";
-  } else {
-    subject = "Smart Reminder - Verification Code";
+    pillLabel = "PASSWORD RESET";
+    heading = "Reset your password";
+    introLine = "We received a request to reset your Smart Reminder password. Enter this 6-digit code in the app to set a new password.";
+    safetyNote = "If you did not request a password reset, you can safely ignore this email — your password will not change.";
   }
 
-  var htmlBody = 
-    "<div style='font-family: Arial, sans-serif; max-width: 500px; margin: auto; padding: 20px; border: 1px solid #E5E7EB; border-radius: 12px;'>" +
-      "<h2 style='color: #4F46E5; text-align: center; margin-bottom: 24px;'>Smart Reminder</h2>" +
-      "<p style='color: #374151; font-size: 16px;'>Hello,</p>" +
-      "<p style='color: #374151; font-size: 15px;'>Your verification code is:</p>" +
-      "<div style='background-color: #EEF2FF; border: 1px dashed #6366F1; border-radius: 8px; padding: 16px; text-align: center; margin: 24px 0;'>" +
-        "<span style='font-size: 32px; font-weight: bold; letter-spacing: 6px; color: #4F46E5;'>" + otp + "</span>" +
+  var cleanName = (recipientName || "").toString().trim();
+  var greetingText = cleanName ? ("Hi " + cleanName + ",") : "Hello,";
+  var safeGreeting = cleanName ? ("Hi " + escapeHtml(cleanName) + ",") : "Hello,";
+  var safeOtp = escapeHtml(otp);
+  var preheader = "Your Smart Reminder verification code is " + safeOtp + " (expires in " + expiryMins + " minutes).";
+
+  var mainCardHtml =
+    "<div style='background-color:#EDEBFD;border:1.5px solid #DDD8FF;border-radius:16px;padding:20px 16px;text-align:center;margin:0 0 18px 0;'>" +
+      "<div style='font-size:11px;font-weight:700;letter-spacing:0.9px;color:#6B6F8D;text-transform:uppercase;margin-bottom:10px;'>One-Time Passcode</div>" +
+      "<div style='display:inline-block;background-color:#FFFFFF;border:1.5px dashed #6C63FF;border-radius:12px;padding:12px 20px;'>" +
+        "<span style='font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:32px;font-weight:800;letter-spacing:10px;padding-left:10px;color:#4F46E5;font-variant-numeric:tabular-nums;'>" + safeOtp + "</span>" +
       "</div>" +
-      "<p style='color: #6B7280; font-size: 14px;'>This code is valid for <strong>5 minutes</strong>. Do not share this code with anyone.</p>" +
-      "<hr style='border: none; border-top: 1px solid #E5E7EB; margin: 24px 0;' />" +
-      "<p style='color: #9CA3AF; font-size: 12px; text-align: center;'>If you did not request this code, please ignore this email.</p>" +
-    "</div>";
+      "<div style='margin-top:12px;'>" +
+        "<span style='display:inline-block;background-color:#FFFFFF;border:1px solid #DDD8FF;color:#475569;font-size:12px;font-weight:600;padding:4px 12px;border-radius:999px;'>Valid for " + expiryMins + " minutes &bull; Keep private</span>" +
+      "</div>" +
+    "</div>" +
+    "<p style='margin:0;color:#475569;font-size:13px;line-height:1.5;'>" +
+      "For your protection, never share or forward this code. Smart Reminder staff will never ask you for it." +
+    "</p>";
 
-  var body = "Your Smart Reminder verification code is: " + otp + "\n\nThis code expires in 5 minutes.";
-
-  MailApp.sendEmail({
-    to: email,
-    subject: subject,
-    body: body,
-    htmlBody: htmlBody
+  var htmlBody = buildProjectEmailHtml({
+    preheader: preheader,
+    pillText: pillLabel,
+    pillBg: "#EDEBFD",
+    pillColor: "#4F46E5",
+    accentBarColor: "#6C63FF",
+    title: heading,
+    greetingHtml: "<p style='margin:0 0 8px 0;color:#0F172A;font-size:15px;font-weight:600;'>" + safeGreeting + "</p>",
+    introHtml: "<p style='margin:0 0 20px 0;color:#475569;font-size:14px;line-height:1.6;'>" + escapeHtml(introLine) + "</p>",
+    mainCardHtml: mainCardHtml,
+    footerNote: safetyNote
   });
 
-  return true;
+  var body =
+    EMAIL_SENDER_NAME + " - " + EMAIL_TAGLINE + "\n\n" +
+    greetingText + "\n\n" +
+    introLine + "\n\n" +
+    "Your verification code is: " + otp + "\n" +
+    "This code expires in " + expiryMins + " minutes. Never share this code with anyone.\n\n" +
+    safetyNote;
+
+  return sendProjectEmail(email, subject, body, htmlBody);
+}
+
+/**
+ * Sends a branded Sign-In Alert / Login Confirmation email after successful login.
+ */
+function sendLoginAlertEmail(email, recipientName, loginTime) {
+  var cleanName = (recipientName || "").toString().trim();
+  var greetingText = cleanName ? ("Hi " + cleanName + ",") : "Hello,";
+  var safeGreeting = cleanName ? ("Hi " + escapeHtml(cleanName) + ",") : "Hello,";
+  var timeLabel = formatEmailTimestamp(loginTime || new Date());
+  var subject = "Smart Reminder - New Sign-In to Your Account";
+  var preheader = "Your Smart Reminder account was signed in on " + timeLabel + ".";
+
+  var mainCardHtml =
+    "<table role='presentation' width='100%' cellpadding='0' cellspacing='0' style='background-color:#F8F9FE;border:1px solid #E2E8F0;border-radius:14px;margin:0 0 18px 0;'>" +
+      "<tr>" +
+        "<td style='padding:16px 18px;'>" +
+          "<table role='presentation' width='100%' cellpadding='0' cellspacing='0'>" +
+            "<tr>" +
+              "<td style='padding:0 0 10px 0;font-size:12px;color:#6B6F8D;font-weight:600;width:110px;'>Account</td>" +
+              "<td style='padding:0 0 10px 0;font-size:13px;color:#0F172A;font-weight:600;'>" + escapeHtml(email) + "</td>" +
+            "</tr>" +
+            "<tr>" +
+              "<td style='padding:0 0 10px 0;font-size:12px;color:#6B6F8D;font-weight:600;'>Signed in at</td>" +
+              "<td style='padding:0 0 10px 0;font-size:13px;color:#0F172A;font-weight:600;'>" + escapeHtml(timeLabel) + "</td>" +
+            "</tr>" +
+            "<tr>" +
+              "<td style='padding:0;font-size:12px;color:#6B6F8D;font-weight:600;'>Session status</td>" +
+              "<td style='padding:0;font-size:13px;color:#065F46;font-weight:700;'>" +
+                "<span style='color:#10B981;font-size:14px;'>&#9679;</span>&nbsp;Verified &amp; Active" +
+              "</td>" +
+            "</tr>" +
+          "</table>" +
+        "</td>" +
+      "</tr>" +
+    "</table>" +
+    "<div style='background-color:#EDEBFD;border:1px solid #DDD8FF;border-radius:12px;padding:14px 16px;'>" +
+      "<p style='margin:0;color:#475569;font-size:13px;line-height:1.55;'>" +
+        "<strong style='color:#4F46E5;'>Wasn&#39;t you?</strong> Open the Smart Reminder app and use <strong style='color:#0F172A;'>Change Password</strong> or <strong style='color:#0F172A;'>Forgot Password</strong> immediately to secure your account and sign out older sessions." +
+      "</p>" +
+    "</div>";
+
+  var htmlBody = buildProjectEmailHtml({
+    preheader: preheader,
+    pillText: "SIGN-IN CONFIRMED",
+    pillBg: "#D1FAE5",
+    pillColor: "#065F46",
+    accentBarColor: "#6C63FF",
+    title: "You're signed in to Smart Reminder",
+    greetingHtml: "<p style='margin:0 0 8px 0;color:#0F172A;font-size:15px;font-weight:600;'>" + safeGreeting + "</p>",
+    introHtml: "<p style='margin:0 0 20px 0;color:#475569;font-size:14px;line-height:1.6;'>We noticed a new sign-in to your Smart Reminder account. If this was you, no action is needed.</p>",
+    mainCardHtml: mainCardHtml,
+    footerNote: "You are receiving this security email because login alerts are enabled for your Smart Reminder account."
+  });
+
+  var body =
+    EMAIL_SENDER_NAME + " - " + EMAIL_TAGLINE + "\n\n" +
+    greetingText + "\n\n" +
+    "Your Smart Reminder account was just signed in.\n" +
+    "Account: " + email + "\n" +
+    "Signed in at: " + timeLabel + "\n" +
+    "Status: Verified & Active\n\n" +
+    "If this was you, no action is needed. If you didn't sign in, open Smart Reminder and reset or change your password immediately.";
+
+  return sendProjectEmail(email, subject, body, htmlBody);
+}
+
+/**
+ * Sends a branded Welcome / Account Created confirmation email after signup completes.
+ */
+function sendAccountCreatedEmail(email, recipientName, userId) {
+  var cleanName = (recipientName || "").toString().trim();
+  var greetingText = cleanName ? ("Hi " + cleanName + ",") : "Hello,";
+  var safeGreeting = cleanName ? ("Hi " + escapeHtml(cleanName) + ",") : "Hello,";
+  var subject = "Welcome to Smart Reminder - Your Account Is Ready";
+  var preheader = "Welcome to Smart Reminder! Your account is verified and ready to use.";
+
+  var mainCardHtml =
+    "<table role='presentation' width='100%' cellpadding='0' cellspacing='0' style='background-color:#F8F9FE;border:1px solid #E2E8F0;border-radius:14px;margin:0 0 20px 0;'>" +
+      "<tr>" +
+        "<td style='padding:16px 18px;'>" +
+          "<table role='presentation' width='100%' cellpadding='0' cellspacing='0'>" +
+            "<tr>" +
+              "<td style='padding:0 0 10px 0;font-size:12px;color:#6B6F8D;font-weight:600;width:105px;'>Name</td>" +
+              "<td style='padding:0 0 10px 0;font-size:13px;color:#0F172A;font-weight:600;'>" + escapeHtml(cleanName || "Smart Reminder User") + "</td>" +
+            "</tr>" +
+            "<tr>" +
+              "<td style='padding:0 0 10px 0;font-size:12px;color:#6B6F8D;font-weight:600;'>Email</td>" +
+              "<td style='padding:0 0 10px 0;font-size:13px;color:#0F172A;font-weight:600;'>" + escapeHtml(email) + "</td>" +
+            "</tr>" +
+            (userId
+              ? ("<tr>" +
+                  "<td style='padding:0;font-size:12px;color:#6B6F8D;font-weight:600;'>Account ID</td>" +
+                  "<td style='padding:0;font-size:12px;color:#4F46E5;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-weight:700;'>" + escapeHtml(userId) + "</td>" +
+                "</tr>")
+              : "") +
+          "</table>" +
+        "</td>" +
+      "</tr>" +
+    "</table>" +
+    "<div style='font-size:13px;font-weight:700;color:#0F172A;margin-bottom:10px;'>Get started in Smart Reminder</div>" +
+    "<table role='presentation' width='100%' cellpadding='0' cellspacing='0'>" +
+      "<tr>" +
+        "<td style='padding:0 0 10px 0;vertical-align:top;width:28px;'>" +
+          "<span style='display:inline-block;width:20px;height:20px;line-height:20px;text-align:center;background-color:#EDEBFD;color:#6C63FF;border-radius:999px;font-size:11px;font-weight:700;'>1</span>" +
+        "</td>" +
+        "<td style='padding:0 0 10px 0;font-size:13px;color:#475569;line-height:1.45;'>" +
+          "<strong style='color:#0F172A;'>Smart Alarms &amp; Voice Alerts:</strong> Full-screen alarms and spoken medicine announcements keep you on track." +
+        "</td>" +
+      "</tr>" +
+      "<tr>" +
+        "<td style='padding:0 0 10px 0;vertical-align:top;width:28px;'>" +
+          "<span style='display:inline-block;width:20px;height:20px;line-height:20px;text-align:center;background-color:#EDEBFD;color:#6C63FF;border-radius:999px;font-size:11px;font-weight:700;'>2</span>" +
+        "</td>" +
+        "<td style='padding:0 0 10px 0;font-size:13px;color:#475569;line-height:1.45;'>" +
+          "<strong style='color:#0F172A;'>Flexible Schedules:</strong> Create Daily, Weekly, Monthly, or Custom day repeats tailored to your routine." +
+        "</td>" +
+      "</tr>" +
+      "<tr>" +
+        "<td style='padding:0;vertical-align:top;width:28px;'>" +
+          "<span style='display:inline-block;width:20px;height:20px;line-height:20px;text-align:center;background-color:#EDEBFD;color:#6C63FF;border-radius:999px;font-size:11px;font-weight:700;'>3</span>" +
+        "</td>" +
+        "<td style='padding:0;font-size:13px;color:#475569;line-height:1.45;'>" +
+          "<strong style='color:#0F172A;'>Reliable Offline Sync:</strong> Check off reminders anytime offline; updates sync automatically when reconnected." +
+        "</td>" +
+      "</tr>" +
+    "</table>";
+
+  var htmlBody = buildProjectEmailHtml({
+    preheader: preheader,
+    pillText: "ACCOUNT CREATED",
+    pillBg: "#D1FAE5",
+    pillColor: "#065F46",
+    accentBarColor: "#10B981",
+    title: "Welcome to Smart Reminder!",
+    greetingHtml: "<p style='margin:0 0 8px 0;color:#0F172A;font-size:15px;font-weight:600;'>" + safeGreeting + "</p>",
+    introHtml: "<p style='margin:0 0 20px 0;color:#475569;font-size:14px;line-height:1.6;'>Your email has been verified and your Smart Reminder account is now active. Sign in anytime in the app to start organizing your reminders.</p>",
+    mainCardHtml: mainCardHtml,
+    footerNote: "Need help? Re-open the Smart Reminder app anytime to manage your notifications, alarm mode, and profile."
+  });
+
+  var body =
+    EMAIL_SENDER_NAME + " - " + EMAIL_TAGLINE + "\n\n" +
+    greetingText + "\n\n" +
+    "Welcome to Smart Reminder! Your email is verified and your account is ready.\n\n" +
+    "Account Details:\n" +
+    "- Name: " + (cleanName || "Smart Reminder User") + "\n" +
+    "- Email: " + email + "\n" +
+    (userId ? ("- Account ID: " + userId + "\n") : "") + "\n" +
+    "Open the Smart Reminder app to sign in and create your first reminder.\n\n" +
+    "Never miss what matters!";
+
+  return sendProjectEmail(email, subject, body, htmlBody);
+}
+
+/**
+ * Helper to test the Smart Reminder OTP email sender directly from the Apps Script editor.
+ * Sends a sample OTP email to [recipientEmail] (defaults to the active Apps Script owner).
+ */
+function testSmartReminderEmailSender(recipientEmail) {
+  var target = (recipientEmail || "").toString().trim();
+  if (!target) {
+    target = Session.getActiveUser().getEmail() || Session.getEffectiveUser().getEmail();
+  }
+  if (!target) {
+    throw new Error("Please pass a recipient email address to testSmartReminderEmailSender.");
+  }
+  sendOtpEmail(target, "278119", "reset", "Neetya");
+  return "Sample Smart Reminder OTP email sent to " + target;
+}
+
+/**
+ * Helper to send all 3 Smart Reminder email designs (Password Reset OTP, Login Alert,
+ * and Account Creation Welcome) directly from the Apps Script editor for Gmail preview.
+ */
+function testAllSmartReminderEmails(recipientEmail) {
+  var target = (recipientEmail || "").toString().trim();
+  if (!target) {
+    target = Session.getActiveUser().getEmail() || Session.getEffectiveUser().getEmail();
+  }
+  if (!target) {
+    throw new Error("Please pass a recipient email address to testAllSmartReminderEmails.");
+  }
+  sendOtpEmail(target, "278119", "reset", "Neetya");
+  sendLoginAlertEmail(target, "Neetya", new Date());
+  sendAccountCreatedEmail(target, "Neetya", "USR-DEMO-001");
+  return "Sent OTP, Login Alert, and Account Created emails to " + target;
 }
 
 /**
@@ -1495,9 +2108,10 @@ function handleSendSignupOtp(data) {
     }
 
     var ss = getSpreadsheet();
-    var usersSheet = ss.getSheetByName(USERS_SHEET);
+    var usersSheet = getUserSheet(ss);
     if (usersSheet && usersSheet.getLastRow() > 1) {
-      var emailValues = usersSheet.getRange(2, 3, usersSheet.getLastRow() - 1, 1).getValues();
+      var cols = getUserColumnIndices(usersSheet);
+      var emailValues = usersSheet.getRange(2, cols.email, usersSheet.getLastRow() - 1, 1).getValues();
       for (var i = 0; i < emailValues.length; i++) {
         if ((emailValues[i][0] || "").toString().trim().toLowerCase() === email) {
           return jsonResponse({
@@ -1518,9 +2132,9 @@ function handleSendSignupOtp(data) {
     var createdAt = now.toISOString();
 
     // Store in OTP sheet (prepend ' to preserve full string)
-    otpSheet.appendRow([otpId, email, "'" + otp, "signup", expiresAt, "FALSE", createdAt]);
+    otpSheet.appendRow([otpId, email, "'" + otp, "signup", expiresAt, "FALSE", createdAt, ""]);
 
-    sendOtpEmail(email, otp, "signup");
+    sendOtpEmail(email, otp, "signup", (data.name || "").toString().trim());
 
     return jsonResponse({
       success: true,
@@ -1556,7 +2170,7 @@ function handleSendLoginOtp(data) {
     }
 
     var ss = getSpreadsheet();
-    var usersSheet = ss.getSheetByName(USERS_SHEET);
+    var usersSheet = getUserSheet(ss);
     if (!usersSheet || usersSheet.getLastRow() <= 1) {
       return jsonResponse({
         success: false,
@@ -1564,11 +2178,15 @@ function handleSendLoginOtp(data) {
       });
     }
 
-    var emailValues = usersSheet.getRange(2, 3, usersSheet.getLastRow() - 1, 1).getValues();
+    var cols = getUserColumnIndices(usersSheet);
+    var maxCol = Math.max(cols.name, cols.email, usersSheet.getLastColumn());
+    var rows = usersSheet.getRange(2, 1, usersSheet.getLastRow() - 1, maxCol).getValues();
     var userExists = false;
-    for (var i = 0; i < emailValues.length; i++) {
-      if ((emailValues[i][0] || "").toString().trim().toLowerCase() === email) {
+    var userName = "";
+    for (var i = 0; i < rows.length; i++) {
+      if ((rows[i][cols.email - 1] || "").toString().trim().toLowerCase() === email) {
         userExists = true;
+        userName = (rows[i][cols.name - 1] || "").toString().trim();
         break;
       }
     }
@@ -1590,9 +2208,9 @@ function handleSendLoginOtp(data) {
     var createdAt = now.toISOString();
 
     // Store in OTP sheet
-    otpSheet.appendRow([otpId, email, "'" + otp, "login", expiresAt, "FALSE", createdAt]);
+    otpSheet.appendRow([otpId, email, "'" + otp, "login", expiresAt, "FALSE", createdAt, ""]);
 
-    sendOtpEmail(email, otp, "login");
+    sendOtpEmail(email, otp, "login", userName);
 
     return jsonResponse({
       success: true,
@@ -1628,7 +2246,7 @@ function handleSendResetOtp(data) {
     }
 
     var ss = getSpreadsheet();
-    var usersSheet = ss.getSheetByName(USERS_SHEET);
+    var usersSheet = getUserSheet(ss);
     if (!usersSheet || usersSheet.getLastRow() <= 1) {
       return jsonResponse({
         success: false,
@@ -1636,11 +2254,15 @@ function handleSendResetOtp(data) {
       });
     }
 
-    var emailValues = usersSheet.getRange(2, 3, usersSheet.getLastRow() - 1, 1).getValues();
+    var cols = getUserColumnIndices(usersSheet);
+    var maxCol = Math.max(cols.name, cols.email, usersSheet.getLastColumn());
+    var rows = usersSheet.getRange(2, 1, usersSheet.getLastRow() - 1, maxCol).getValues();
     var userExists = false;
-    for (var i = 0; i < emailValues.length; i++) {
-      if ((emailValues[i][0] || "").toString().trim().toLowerCase() === email) {
+    var userName = "";
+    for (var i = 0; i < rows.length; i++) {
+      if ((rows[i][cols.email - 1] || "").toString().trim().toLowerCase() === email) {
         userExists = true;
+        userName = (rows[i][cols.name - 1] || "").toString().trim();
         break;
       }
     }
@@ -1662,9 +2284,9 @@ function handleSendResetOtp(data) {
     var createdAt = now.toISOString();
 
     // Store in OTP sheet with purpose = 'reset'
-    otpSheet.appendRow([otpId, email, "'" + otp, "reset", expiresAt, "FALSE", createdAt]);
+    otpSheet.appendRow([otpId, email, "'" + otp, "reset", expiresAt, "FALSE", createdAt, ""]);
 
-    sendOtpEmail(email, otp, "reset");
+    sendOtpEmail(email, otp, "reset", userName);
 
     return jsonResponse({
       success: true,
@@ -1781,13 +2403,22 @@ function handleVerifyOtp(data) {
       });
     }
 
-    // Mark verified = TRUE
+    // Mark verified = TRUE and issue single-use resetToken when purpose === "reset"
     sheet.getRange(matchedRowIndex, 6).setValue("TRUE");
-
-    return jsonResponse({
+    var responseObj = {
       success: true,
       message: "OTP verified successfully"
-    });
+    };
+    if (purpose === "reset") {
+      if (sheet.getLastColumn() < 8) {
+        sheet.getRange(1, 8).setValue("resetTokenHash");
+      }
+      var resetToken = generateOpaqueToken();
+      sheet.getRange(matchedRowIndex, 8).setValue(sha256Hex(resetToken));
+      responseObj.resetToken = resetToken;
+    }
+
+    return jsonResponse(responseObj);
   } catch (err) {
     return jsonResponse({
       success: false,
@@ -2047,6 +2678,13 @@ function evaluateReminderDue(parsedDateTime, repeatStr, nowIst) {
   var cleanRepeat = (repeatStr || "None").toString().trim().toLowerCase();
   var pad = function(n) { return (n < 10 ? "0" : "") + n; };
   var todayDateStr = nowYear + "-" + pad(nowMonth) + "-" + pad(nowDay);
+
+  // Repeating reminders must not fire before their start date
+  var startDateKey = rYear * 10000 + rMonth * 100 + rDay;
+  var nowDateKey = nowYear * 10000 + nowMonth * 100 + nowDay;
+  if (nowDateKey < startDateKey) {
+    return { isDue: false, reason: "BEFORE_START_DATE" };
+  }
 
   // 1. None: exact date match
   if (cleanRepeat === "none" || cleanRepeat === "") {
