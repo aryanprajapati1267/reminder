@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../services/pref_service.dart';
 import '../theme/app_theme.dart';
 import 'login.dart';
+import 'otp_verification.dart';
 
 class ForgotPasswordScreen extends StatefulWidget {
   const ForgotPasswordScreen({super.key});
@@ -11,18 +12,19 @@ class ForgotPasswordScreen extends StatefulWidget {
 }
 
 class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
-  int _currentStep = 1; // 1: Email, 2: OTP & New Password, 3: Success
+  int _currentStep = 1; // 1: Email, 2: Change/Set New Password (after OTP screen), 3: Success
 
   final TextEditingController _emailController = TextEditingController();
-  final TextEditingController _otpController = TextEditingController();
   final TextEditingController _newPasswordController = TextEditingController();
   final TextEditingController _confirmPasswordController = TextEditingController();
+
+  String? _verifiedOtp;
+  String? _resetToken;
 
   bool _obscureNewPassword = true;
   bool _obscureConfirmPassword = true;
 
   String? _emailError;
-  String? _otpError;
   String? _newPasswordError;
   String? _confirmPasswordError;
 
@@ -31,7 +33,6 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
   @override
   void dispose() {
     _emailController.dispose();
-    _otpController.dispose();
     _newPasswordController.dispose();
     _confirmPasswordController.dispose();
     super.dispose();
@@ -65,10 +66,6 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
     });
 
     if (result['success'] == true) {
-      setState(() {
-        _currentStep = 2;
-      });
-
       ScaffoldMessenger.of(context).hideCurrentSnackBar();
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -77,6 +74,38 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
           duration: const Duration(seconds: 4),
         ),
       );
+
+      final otpResult = await Navigator.push<dynamic>(
+        context,
+        MaterialPageRoute(
+          builder: (context) => OtpVerificationScreen(
+            email: email,
+            purpose: 'reset',
+          ),
+        ),
+      );
+
+      if (!mounted) return;
+
+      if (otpResult is Map && otpResult['verified'] == true) {
+        setState(() {
+          _verifiedOtp = otpResult['otp']?.toString();
+          _resetToken = otpResult['resetToken']?.toString();
+          _newPasswordController.clear();
+          _confirmPasswordController.clear();
+          _newPasswordError = null;
+          _confirmPasswordError = null;
+          _currentStep = 2;
+        });
+      } else if (otpResult == true) {
+        setState(() {
+          _newPasswordController.clear();
+          _confirmPasswordController.clear();
+          _newPasswordError = null;
+          _confirmPasswordError = null;
+          _currentStep = 2;
+        });
+      }
     } else {
       setState(() {
         _emailError = result['message'] as String? ??
@@ -87,21 +116,10 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
 
   bool _validateStep2() {
     bool isValid = true;
-    final otp = _otpController.text.trim();
     final newPass = _newPasswordController.text;
     final confirmPass = _confirmPasswordController.text;
 
     setState(() {
-      if (otp.isEmpty) {
-        _otpError = 'Please enter the verification code';
-        isValid = false;
-      } else if (otp.length != 6) {
-        _otpError = 'Verification code must be 6 digits';
-        isValid = false;
-      } else {
-        _otpError = null;
-      }
-
       if (newPass.isEmpty) {
         _newPasswordError = 'Please enter a new password';
         isValid = false;
@@ -135,40 +153,13 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
     });
 
     final email = _emailController.text.trim();
-    final otp = _otpController.text.trim();
     final newPass = _newPasswordController.text;
 
-    // Verify OTP on backend before resetting password
-    final verifyResult = await PrefService.verifyOtpApi(
-      email: email,
-      otp: otp,
-      purpose: 'reset',
-    );
-
-    if (!mounted) return;
-
-    if (verifyResult['success'] != true) {
-      final otpMsg = (verifyResult['message'] as String?) ?? 'Invalid or expired OTP';
-      setState(() {
-        _isLoading = false;
-        _otpError = otpMsg;
-      });
-      ScaffoldMessenger.of(context).hideCurrentSnackBar();
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(otpMsg),
-          backgroundColor: context.colors.danger,
-        ),
-      );
-      return;
-    }
-
-    final resetToken = verifyResult['resetToken']?.toString();
     final result = await PrefService.resetPassword(
       email: email,
       newPassword: newPass,
-      otp: otp,
-      resetToken: resetToken,
+      otp: _verifiedOtp,
+      resetToken: _resetToken,
     );
 
     if (!mounted) return;
@@ -259,14 +250,18 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
             ),
             onPressed: () {
               if (_currentStep == 2) {
-                setState(() => _currentStep = 1);
+                setState(() {
+                  _verifiedOtp = null;
+                  _resetToken = null;
+                  _currentStep = 1;
+                });
               } else {
                 Navigator.pop(context);
               }
             },
           ),
           Text(
-            'Forgot Password?',
+            _currentStep == 2 ? 'Change Password' : 'Forgot Password?',
             style: TextStyle(
               fontSize: 18,
               fontWeight: FontWeight.bold,
@@ -478,12 +473,12 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
     );
   }
 
-  // STEP 2: Verify OTP & Set New Password
+  // STEP 2: Change / Set New Password (after OTP verification)
   Widget _buildStep2ResetPassword(AppColors colors, bool isDark) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        // Notice banner
+        // Verified banner
         Container(
           padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
@@ -496,12 +491,12 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
               Container(
                 padding: const EdgeInsets.all(8),
                 decoration: BoxDecoration(
-                  color: colors.primary,
+                  color: colors.success,
                   borderRadius: BorderRadius.circular(12),
                 ),
-                child: Icon(
-                  Icons.mark_email_read_rounded,
-                  color: colors.onPrimary,
+                child: const Icon(
+                  Icons.verified_user_rounded,
+                  color: Colors.white,
                   size: 20,
                 ),
               ),
@@ -511,7 +506,7 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Verification Code Sent',
+                      'OTP Verified',
                       style: TextStyle(
                         fontSize: 14,
                         fontWeight: FontWeight.bold,
@@ -520,7 +515,7 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      'Enter the OTP sent to ${_emailController.text} and create your new password.',
+                      'Create a new password for ${_emailController.text.trim()}.',
                       style: TextStyle(
                         fontSize: 12,
                         color: colors.textSecondary,
@@ -535,7 +530,7 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
         ),
         const SizedBox(height: 20),
 
-        // Form Fields
+        // Password Fields Card
         Container(
           padding: const EdgeInsets.all(20),
           decoration: BoxDecoration(
@@ -555,61 +550,6 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // OTP Field
-              Text(
-                'Verification Code (OTP)',
-                style: TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w600,
-                  color: colors.textPrimary,
-                ),
-              ),
-              const SizedBox(height: 8),
-              TextField(
-                controller: _otpController,
-                keyboardType: TextInputType.number,
-                textInputAction: TextInputAction.next,
-                autofillHints: const [AutofillHints.oneTimeCode],
-                style: TextStyle(color: colors.textPrimary),
-                onChanged: (_) {
-                  if (_otpError != null) setState(() => _otpError = null);
-                },
-                decoration: InputDecoration(
-                  hintText: 'Enter 6-digit code',
-                  hintStyle: TextStyle(color: colors.textHint, fontSize: 14),
-                  prefixIcon: Icon(
-                    Icons.pin_outlined,
-                    color: colors.primary,
-                    size: 22,
-                  ),
-                  errorText: _otpError,
-                  filled: true,
-                  fillColor: colors.inputFill,
-                  contentPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 18),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(AppRadii.lg),
-                    borderSide: BorderSide.none,
-                  ),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(AppRadii.lg),
-                    borderSide: BorderSide(color: colors.border, width: 1),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(AppRadii.lg),
-                    borderSide: BorderSide(color: colors.primary, width: 1.5),
-                  ),
-                  errorBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(AppRadii.lg),
-                    borderSide: BorderSide(color: colors.danger, width: 1),
-                  ),
-                  focusedErrorBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(AppRadii.lg),
-                    borderSide: BorderSide(color: colors.danger, width: 1.5),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 20),
-
               // New Password
               Text(
                 'New Password',
@@ -787,20 +727,6 @@ class _ForgotPasswordScreenState extends State<ForgotPasswordScreen> {
                         fontWeight: FontWeight.bold,
                       ),
                     ),
-            ),
-          ),
-        ),
-        const SizedBox(height: 16),
-        Center(
-          child: TextButton(
-            onPressed: _isLoading ? null : _handleSendOtp,
-            child: Text(
-              "Didn't receive code? Resend OTP",
-              style: TextStyle(
-                color: colors.primary,
-                fontWeight: FontWeight.w600,
-                fontSize: 14,
-              ),
             ),
           ),
         ),

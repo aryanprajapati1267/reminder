@@ -11,8 +11,10 @@ import 'package:reminder/services/notification_service.dart';
 import 'package:reminder/Screens/profile.dart';
 import 'package:reminder/theme/app_theme.dart';
 import 'package:reminder/widgets/app_logo.dart';
+import 'package:reminder/widgets/user_avatar.dart';
 import 'package:reminder/services/history_service.dart';
 import 'package:reminder/Screens/history.dart';
+import 'package:reminder/Screens/login.dart';
 
 typedef DashboardScreen = HomeScreen;
 
@@ -713,6 +715,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    PrefService.profileRevision.addListener(_onProfileRevisionChanged);
     HomeScreen._activeState = this;
     _loadAlarmMode();
     _loadDoneOccurrences();
@@ -835,8 +838,27 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   bool _isFetchingReminders = false;
+  bool _isRedirectingToLogin = false;
 
-  Future<void> _fetchReminders() async {
+  Future<void> _handleUnauthorizedSession(String? message) async {
+    if (_isRedirectingToLogin || !mounted) return;
+    _isRedirectingToLogin = true;
+    await PrefService.logout(revokeRemote: false);
+    if (!mounted) return;
+    final cleanMsg = (message ?? '').trim();
+    final notice = cleanMsg.isNotEmpty
+        ? '$cleanMsg. Please sign in again.'
+        : 'Session expired or invalid. Please sign in again.';
+    Navigator.pushAndRemoveUntil(
+      context,
+      MaterialPageRoute(
+        builder: (context) => LoginScreen(sessionNotice: notice),
+      ),
+      (route) => false,
+    );
+  }
+
+  Future<void> _fetchReminders({bool userInitiated = false}) async {
     if (_isFetchingReminders) {
       debugPrint('DEBUG: _fetchReminders already in progress, skipping duplicate call');
       return;
@@ -865,8 +887,29 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           .where((id) => id.isNotEmpty)
           .toSet();
 
-      final backendList = await PrefService.getRemindersApi(userId: uid);
+      final fetchResult = await PrefService.fetchRemindersWithStatus(userId: uid);
       if (!mounted) return;
+
+      if (!fetchResult.success) {
+        if (fetchResult.unauthorized) {
+          await _handleUnauthorizedSession(fetchResult.message);
+        } else {
+          debugPrint('DEBUG: Reminder refresh failed (${fetchResult.message}); preserving cached reminders.');
+          if (userInitiated && mounted) {
+            ScaffoldMessenger.of(context).hideCurrentSnackBar();
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: const Text('Could not refresh reminders. Showing saved reminders.'),
+                backgroundColor: context.colors.warning,
+                duration: const Duration(seconds: 2),
+              ),
+            );
+          }
+        }
+        return;
+      }
+
+      final backendList = fetchResult.reminders;
 
       // Set of pending reminder ids AFTER the network call
       final pendingAfter = (await PrefService.getPendingCompletions())
@@ -930,13 +973,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       );
 
       // Synchronize notification scheduling for active/completed reminders
+      final Set<String> validActiveIds = {};
       for (final r in userReminders) {
         if (r.completed) {
           NotificationService.cancelReminderNotifications(r.id ?? '');
         } else {
+          if (r.id != null && r.id!.isNotEmpty) {
+            validActiveIds.add(r.id!);
+          }
           NotificationService.scheduleReminder(r);
         }
       }
+      await AlarmService.pruneOrphanedAlarms(validActiveIds);
 
       // Sync any pending completions to backend
       await PrefService.syncPendingCompletions();
@@ -962,6 +1010,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final timeStr = '$hour:$min $period';
 
     bool saveSuccess = false;
+    bool isUnauthorized = false;
     String? errorMessage;
     try {
       final res = await PrefService.addReminderApi(reminder: {
@@ -1007,11 +1056,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           }
         }
       } else {
+        isUnauthorized = res['unauthorized'] == true;
         errorMessage = res['message']?.toString() ?? 'Failed to save reminder to server';
       }
     } catch (e) {
       errorMessage = e.toString();
       debugPrint('DEBUG: Error saving reminder: $e');
+    }
+
+    if (isUnauthorized) {
+      await _handleUnauthorizedSession(errorMessage);
+      return;
     }
 
     if (saveSuccess) {
@@ -1060,6 +1115,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final timeStr = '$hour:$min $period';
 
     bool updateSuccess = false;
+    bool isUnauthorized = false;
     String? errorMessage;
     try {
       final res = await PrefService.updateReminderApi(reminder: {
@@ -1079,11 +1135,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       if (res['success'] == true) {
         updateSuccess = true;
       } else {
+        isUnauthorized = res['unauthorized'] == true;
         errorMessage = res['message']?.toString();
       }
     } catch (e) {
       errorMessage = e.toString();
       debugPrint('DEBUG: Error updating reminder: $e');
+    }
+
+    if (isUnauthorized) {
+      await _handleUnauthorizedSession(errorMessage);
+      return;
     }
 
     if (updateSuccess) {
@@ -1134,6 +1196,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     try {
       if (r.id != null && r.id!.isNotEmpty) {
         final res = await PrefService.deleteReminderApi(id: r.id!, userId: uid);
+        if (res['unauthorized'] == true) {
+          await _handleUnauthorizedSession(res['message']?.toString());
+          return;
+        }
         if (res['success'] == true && mounted) {
           ScaffoldMessenger.of(context).hideCurrentSnackBar();
           ScaffoldMessenger.of(context).showSnackBar(
@@ -1197,14 +1263,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       debugPrint('DEBUG: [parseDate] Fallback to today used (input was null)');
       return DateTime.now();
     }
-    if (dateVal is DateTime) return dateVal;
-    final s = dateVal.toString().trim();
+    if (dateVal is DateTime) {
+      final local = dateVal.isUtc ? dateVal.toLocal() : dateVal;
+      return DateTime(local.year, local.month, local.day);
+    }
+    final s = dateVal.toString().trim().replaceFirst(RegExp(r"^'+"), '');
     if (s.isEmpty || s.toLowerCase() == 'today') {
       debugPrint('DEBUG: [parseDate] Fallback to today used (input was "$s")');
       return DateTime.now();
     }
     try {
-      return DateTime.parse(s);
+      final parsed = DateTime.parse(s);
+      final local = parsed.isUtc ? parsed.toLocal() : parsed;
+      return DateTime(local.year, local.month, local.day);
     } catch (_) {}
 
     final textMatch = RegExp(
@@ -1225,10 +1296,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final parts = s.split(RegExp(r'[-/]'));
     if (parts.length == 3) {
       try {
-        final y = int.parse(parts[0]);
-        final m = int.parse(parts[1]);
-        final d = int.parse(parts[2]);
-        return DateTime(y, m, d);
+        if (parts[0].length == 4) {
+          final y = int.parse(parts[0]);
+          final m = int.parse(parts[1]);
+          final d = int.parse(parts[2]);
+          return DateTime(y, m, d);
+        }
+        if (parts[2].length == 4) {
+          final d = int.parse(parts[0]);
+          final m = int.parse(parts[1]);
+          final y = int.parse(parts[2]);
+          return DateTime(y, m, d);
+        }
       } catch (_) {}
     }
     debugPrint('DEBUG: [parseDate] Fallback to today used (unrecognized date: "$s")');
@@ -1241,10 +1320,23 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       return const TimeOfDay(hour: 10, minute: 0);
     }
     if (timeVal is TimeOfDay) return timeVal;
-    final s = timeVal.toString().trim();
+    if (timeVal is DateTime) {
+      final local = timeVal.isUtc ? timeVal.toLocal() : timeVal;
+      return TimeOfDay(hour: local.hour, minute: local.minute);
+    }
+    final s = timeVal.toString().trim().replaceFirst(RegExp(r"^'+"), '');
     if (s.isEmpty) {
       debugPrint('DEBUG: [parseTime] Fallback to 10:00 AM used (input was empty)');
       return const TimeOfDay(hour: 10, minute: 0);
+    }
+
+    // Handle full ISO timestamps (e.g. legacy 1899-12-30T12:54:00.000Z from Sheets) in local timezone
+    if (s.contains('T') || RegExp(r'^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}').hasMatch(s)) {
+      final parsedIso = DateTime.tryParse(s);
+      if (parsedIso != null) {
+        final local = parsedIso.isUtc ? parsedIso.toLocal() : parsedIso;
+        return TimeOfDay(hour: local.hour, minute: local.minute);
+      }
     }
 
     final amPmMatch = RegExp(r'(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)', caseSensitive: false).firstMatch(s);
@@ -1283,8 +1375,19 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     return false;
   }
 
+  void _onProfileRevisionChanged() {
+    PrefService.getUserName().then((name) {
+      if (!mounted) return;
+      final trimmed = name?.trim() ?? '';
+      if (trimmed.isNotEmpty && trimmed != _userName) {
+        setState(() => _userName = trimmed);
+      }
+    });
+  }
+
   @override
   void dispose() {
+    PrefService.profileRevision.removeListener(_onProfileRevisionChanged);
     WidgetsBinding.instance.removeObserver(this);
     if (HomeScreen._activeState == this) {
       HomeScreen._activeState = null;
@@ -1409,7 +1512,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   Widget homePage() {
     return RefreshIndicator(
-      onRefresh: _fetchReminders,
+      onRefresh: () => _fetchReminders(userInitiated: true),
       child: SingleChildScrollView(
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.all(20),
@@ -1495,22 +1598,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       child: InkWell(
         onTap: () => setState(() => nav = 3),
         borderRadius: BorderRadius.circular(AppRadii.pill),
-        child: Container(
-          width: size,
-          height: size,
-          decoration: BoxDecoration(
-            color: context.colors.primarySoft,
-            shape: BoxShape.circle,
-          ),
-          child: Center(
-            child: Text(
-              initial,
-              style: TextStyle(
-                color: primary,
-                fontSize: 18,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
+        child: UserAvatar(
+          size: size,
+          fallbackText: initial,
+          backgroundColor: context.colors.primarySoft,
+          textStyle: TextStyle(
+            color: primary,
+            fontSize: 18,
+            fontWeight: FontWeight.bold,
           ),
         ),
       ),
@@ -4170,7 +4265,24 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 navItem(0, Icons.home_outlined, Icons.home_rounded, "Home"),
                 navItem(1, Icons.calendar_month_outlined, Icons.calendar_month, "Calendar"),
                 navItem(2, Icons.history, Icons.history_rounded, "History"),
-                navItem(3, Icons.person_outline_rounded, Icons.person_rounded, "Profile"),
+                navItem(
+                  3,
+                  Icons.person_outline_rounded,
+                  Icons.person_rounded,
+                  "Profile",
+                  iconWidget: UserAvatar(
+                    size: 24,
+                    fallbackIcon: nav == 3
+                        ? Icons.person_rounded
+                        : Icons.person_outline_rounded,
+                    fallbackIconSize: 24,
+                    fallbackIconColor:
+                        nav == 3 ? colors.primary : colors.textHint,
+                    transparentWhenFallbackIcon: true,
+                    borderColor: nav == 3 ? colors.primary : colors.border,
+                    borderWidth: nav == 3 ? 1.8 : 1.0,
+                  ),
+                ),
               ],
             ),
           ),
@@ -4183,8 +4295,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     int index,
     IconData unselectedIcon,
     IconData selectedIcon,
-    String title,
-  ) {
+    String title, {
+    Widget? iconWidget,
+  }) {
     final bool selected = nav == index;
     final colors = context.colors;
 
@@ -4201,10 +4314,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               mainAxisAlignment: MainAxisAlignment.center,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(
-                  selected ? selectedIcon : unselectedIcon,
-                  color: selected ? colors.primary : colors.textHint,
-                ),
+                iconWidget ??
+                    Icon(
+                      selected ? selectedIcon : unselectedIcon,
+                      color: selected ? colors.primary : colors.textHint,
+                    ),
                 const SizedBox(height: 2),
                 Text(
                   title,

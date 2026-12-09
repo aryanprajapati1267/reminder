@@ -4,6 +4,7 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:reminder/Screens/forgot_password.dart';
 import 'package:reminder/Screens/home.dart';
+import 'package:reminder/Screens/login.dart';
 import 'package:reminder/Screens/signup.dart';
 import 'package:reminder/Screens/splash.dart';
 import 'package:reminder/services/alarm_service.dart';
@@ -495,13 +496,23 @@ void main() {
       await tester.tap(find.text('Send Reset Link / OTP'));
       await tester.pumpAndSettle();
 
+      // Dedicated OTP Verification page
+      expect(find.text('Verify Reset Code'), findsOneWidget);
+      await tester.enterText(find.byType(TextField), '654321');
+      await tester.pump();
+      await tester.tap(find.text('Verify OTP'));
+      await tester.pumpAndSettle();
+
+      // Change Password step without OTP field
+      expect(find.text('Change Password'), findsOneWidget);
       final fields = find.byType(TextField);
-      await tester.enterText(fields.at(0), '654321');
+      await tester.enterText(fields.at(0), 'NewStrongPass1');
       await tester.enterText(fields.at(1), 'NewStrongPass1');
-      await tester.enterText(fields.at(2), 'NewStrongPass1');
       await tester.tap(find.text('Reset Password'));
       await tester.pumpAndSettle();
 
+      final verifyCalls = recordedRequests.where((r) => r['action'] == 'verifyOtp').toList();
+      expect(verifyCalls.length, 1);
       final resetCall = recordedRequests.lastWhere((r) => r['action'] == 'resetPassword');
       expect(resetCall['otp'], '654321');
       expect(resetCall['resetToken'], 'RESET-PROOF-555');
@@ -797,6 +808,169 @@ void main() {
           DateTime(2026, 5, 31, 9, 0),
           DateTime(2026, 6, 30, 9, 0),
         ]),
+      );
+    });
+
+    test('Fix 10: fetchRemindersWithStatus exposes unauthorized & network errors without masking them as empty', () async {
+      await PrefService.saveUserSession(
+        email: 'tok@example.com',
+        name: 'Token User',
+        userId: 'USR-FETCH-1',
+        token: 'EXPIRED_TOK',
+      );
+
+      PrefService.setMockHandler((payload) async {
+        if (payload['action'] == 'getReminders') {
+          return {
+            'success': false,
+            'unauthorized': true,
+            'message': 'Unauthorized: valid session token required',
+          };
+        }
+        return {'success': false};
+      });
+
+      final unauthRes = await PrefService.fetchRemindersWithStatus(userId: 'USR-FETCH-1');
+      expect(unauthRes.success, isFalse);
+      expect(unauthRes.unauthorized, isTrue);
+      expect(unauthRes.message, 'Unauthorized: valid session token required');
+      expect(unauthRes.reminders, isEmpty);
+
+      PrefService.setMockHandler((_) async => {
+            'success': false,
+            'message': 'Network error. Please check your internet connection.',
+          });
+      final netRes = await PrefService.fetchRemindersWithStatus(userId: 'USR-FETCH-1');
+      expect(netRes.success, isFalse);
+      expect(netRes.unauthorized, isFalse);
+      expect(netRes.reminders, isEmpty);
+    });
+
+    testWidgets('Fix 11: HomeScreen preserves cached reminders when refresh fails due to network error', (tester) async {
+      tester.view.physicalSize = const Size(1080, 2400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() => tester.view.resetPhysicalSize());
+
+      await PrefService.saveUserSession(
+        email: 'offline@example.com',
+        name: 'Offline User',
+        userId: 'USR-CACHE-KEEP',
+        token: 'TOK-VALID',
+      );
+      await PrefService.saveCachedRemindersRaw('USR-CACHE-KEEP', [
+        {
+          'id': 'REM-CACHED-1',
+          'userId': 'USR-CACHE-KEEP',
+          'title': 'Cached Morning Pill',
+          'description': 'Stay visible offline',
+          'category': 'Medicine',
+          'priority': 'High',
+          'date': DateTime.now().toIso8601String().split('T').first,
+          'time': '09:00 AM',
+          'repeat': 'None',
+          'completed': false,
+        },
+      ]);
+
+      PrefService.setMockHandler((payload) async {
+        if (payload['action'] == 'getReminders') {
+          return {
+            'success': false,
+            'message': 'Network error. Please check your internet connection.',
+          };
+        }
+        return {'success': false};
+      });
+
+      await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+      await tester.pumpAndSettle();
+
+      // Cached reminder stays visible and persisted on disk despite failed refresh
+      expect(find.text('Cached Morning Pill'), findsOneWidget);
+      final cachedAfter = await PrefService.getCachedRemindersRaw('USR-CACHE-KEEP');
+      expect(cachedAfter.length, 1);
+      expect(cachedAfter.first['title'], 'Cached Morning Pill');
+    });
+
+    testWidgets('Fix 12: HomeScreen redirects to LoginScreen with notice and keeps pending completions on unauthorized refresh', (tester) async {
+      tester.view.physicalSize = const Size(1080, 2400);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(() => tester.view.resetPhysicalSize());
+
+      // Simulate legacy session without sessionToken + pending offline completion
+      await PrefService.saveUserSession(
+        email: 'legacy@example.com',
+        name: 'Legacy User',
+        userId: 'USR-UNAUTH-1',
+      );
+      await PrefService.addPendingCompletion(
+        'REM-PEND-1',
+        userId: 'USR-UNAUTH-1',
+        payload: {'id': 'REM-PEND-1', 'userId': 'USR-UNAUTH-1', 'completed': true},
+      );
+      await PrefService.saveCachedRemindersRaw('USR-UNAUTH-1', [
+        {
+          'id': 'REM-OLD-1',
+          'userId': 'USR-UNAUTH-1',
+          'title': 'Old Reminder',
+          'description': '',
+          'category': 'Personal',
+          'priority': 'Medium',
+          'date': DateTime.now().toIso8601String().split('T').first,
+          'time': '10:00 AM',
+          'repeat': 'None',
+          'completed': false,
+        },
+      ]);
+
+      PrefService.setMockHandler((payload) async {
+        if (payload['action'] == 'getReminders') {
+          return {
+            'success': false,
+            'unauthorized': true,
+            'message': 'Unauthorized: valid session token required',
+          };
+        }
+        return {'success': false, 'unauthorized': true};
+      });
+
+      await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(LoginScreen), findsOneWidget);
+      expect(
+        find.text('Unauthorized: valid session token required. Please sign in again.'),
+        findsOneWidget,
+      );
+      expect(await PrefService.isLoggedIn(), isFalse);
+      expect(await PrefService.getSessionToken(), isNull);
+      // Offline pending completions survive session reset for next login
+      final pending = await PrefService.getPendingCompletions();
+      expect(pending.any((p) => p['reminderId'] == 'REM-PEND-1'), isTrue);
+    });
+
+    test('Fix 13: HomeScreen.parseDate and parseTime convert UTC ISO strings to local and handle Sheet display formats', () {
+      // Plain text & apostrophe-escaped dates/times
+      expect(HomeScreen.parseDate('2026-12-09'), DateTime(2026, 12, 9));
+      expect(HomeScreen.parseDate("'2026-12-09"), DateTime(2026, 12, 9));
+      expect(HomeScreen.parseDate('09/12/2026'), DateTime(2026, 12, 9));
+      expect(HomeScreen.parseTime('9:50 AM'), const TimeOfDay(hour: 9, minute: 50));
+      expect(HomeScreen.parseTime("'9:50:00 PM"), const TimeOfDay(hour: 21, minute: 50));
+      expect(HomeScreen.parseTime('18:24'), const TimeOfDay(hour: 18, minute: 24));
+
+      // Legacy UTC ISO strings must be converted to local time instead of slicing UTC digits
+      const utcDateSample = '2026-12-08T18:30:00.000Z';
+      final expectedDateLocal = DateTime.parse(utcDateSample).toLocal();
+      expect(
+        HomeScreen.parseDate(utcDateSample),
+        DateTime(expectedDateLocal.year, expectedDateLocal.month, expectedDateLocal.day),
+      );
+
+      const utcTimeSample = '2026-12-09T04:20:00.000Z';
+      final expectedTimeLocal = DateTime.parse(utcTimeSample).toLocal();
+      expect(
+        HomeScreen.parseTime(utcTimeSample),
+        TimeOfDay(hour: expectedTimeLocal.hour, minute: expectedTimeLocal.minute),
       );
     });
   });

@@ -188,7 +188,11 @@ class _OtpVerificationScreenState extends State<OtpVerificationScreen> {
           setState(() {
             _isLoading = false;
           });
-          Navigator.pop(context, true);
+          Navigator.pop(context, {
+            'verified': true,
+            'otp': enteredOtp,
+            'resetToken': result['resetToken']?.toString(),
+          });
         }
       } else {
         setState(() {

@@ -9,6 +9,20 @@ import 'notification_service.dart';
 import 'onesignal_service.dart';
 import 'history_service.dart';
 
+class ReminderFetchResult {
+  final bool success;
+  final bool unauthorized;
+  final String? message;
+  final List<Reminder> reminders;
+
+  const ReminderFetchResult({
+    required this.success,
+    this.unauthorized = false,
+    this.message,
+    this.reminders = const [],
+  });
+}
+
 class PrefService {
   static const String _keyIsLoggedIn = 'isLoggedIn';
   static const String _keyUserName = 'userName';
@@ -19,6 +33,14 @@ class PrefService {
   static const String _keyProfileImagePrefix = 'profile_image_';
   static const String _keyRegisteredUsers = 'registered_users';
   static const String _keyOneSignalVerificationShown = 'onesignal_verification_shown';
+
+  /// Broadcasts changes to the active user's profile info (name, avatar, session).
+  static final ValueNotifier<int> profileRevision = ValueNotifier<int>(0);
+
+  /// Notifies mounted profile/avatar widgets that the cached user profile changed.
+  static void notifyProfileChanged() {
+    profileRevision.value++;
+  }
 
   static const Set<String> _sensitiveLogKeys = {
     'password',
@@ -125,7 +147,7 @@ class PrefService {
   }
 
   static const String appsScriptUrl =
-      'https://script.google.com/macros/s/AKfycbzalNpjBOBpBiCTve99EY7oDF_v_y8Qa0cnddHwfTJqx6vk2MoqIBGy--4d831XUmJHFQ/exec';
+      'https://script.google.com/macros/s/AKfycbw9bmLhksTAH7iO1ptSSgOWKpzcqZkMq0ndWRvE5PSIpsQYzaYdXMqqGIVsaeTI8gKv-Q/exec';
 
   static Future<Map<String, dynamic>> Function(Map<String, dynamic> payload)? _mockHandler;
 
@@ -324,7 +346,7 @@ class PrefService {
       final response = await ApiClient.apiService.addReminder(payload);
       final responseMap = _parseResponseData(response);
       debugPrint('DEBUG: addReminder response = ${sanitizeForLog(responseMap)}');
-      if (responseMap['success'] == true) {
+      if (responseMap['success'] == true || responseMap['unauthorized'] == true) {
         return responseMap;
       }
     } catch (e) {
@@ -343,15 +365,26 @@ class PrefService {
     }
   }
 
-  static Future<List<Reminder>>? _inFlightGetReminders;
+  static Future<ReminderFetchResult>? _inFlightGetReminders;
   static String? _inFlightUserId;
 
-  /// Get reminders for user from Google Sheets via Retrofit / ApiClient
-  static Future<List<Reminder>> getRemindersApi({String? userId}) async {
+  static List<Reminder> _parseReminderList(dynamic list, String uid) {
+    if (list is! List) return const [];
+    return list
+        .map((e) => Reminder.fromJson(Map<String, dynamic>.from(e as Map)))
+        .where((r) => r.userId == uid)
+        .toList();
+  }
+
+  /// Get reminders for user from Google Sheets with explicit auth/error status
+  static Future<ReminderFetchResult> fetchRemindersWithStatus({String? userId}) async {
     final uid = userId ?? await getUserId();
     if (uid == null || uid.isEmpty) {
       debugPrint('DEBUG: getRemindersApi aborted - no logged-in userId');
-      return [];
+      return const ReminderFetchResult(
+        success: false,
+        message: 'No logged-in user session found.',
+      );
     }
 
     if (_inFlightGetReminders != null && _inFlightUserId == uid) {
@@ -372,7 +405,13 @@ class PrefService {
     }
   }
 
-  static Future<List<Reminder>> _fetchRemindersInternal(String uid) async {
+  /// Get reminders for user from Google Sheets via Retrofit / ApiClient
+  static Future<List<Reminder>> getRemindersApi({String? userId}) async {
+    final result = await fetchRemindersWithStatus(userId: userId);
+    return result.reminders;
+  }
+
+  static Future<ReminderFetchResult> _fetchRemindersInternal(String uid) async {
     debugPrint('DEBUG: Calling getReminders for userId = $uid');
     final sessionToken = await getSessionToken();
     if (_mockHandler != null) {
@@ -382,16 +421,19 @@ class PrefService {
         if (sessionToken != null && sessionToken.isNotEmpty) 'token': sessionToken,
       });
       if (res['success'] == true) {
-        final list = res['reminders'] ?? res['data'];
-        if (list is List) {
-          return list
-              .map((e) => Reminder.fromJson(Map<String, dynamic>.from(e as Map)))
-              .where((r) => r.userId == uid)
-              .toList();
-        }
+        return ReminderFetchResult(
+          success: true,
+          reminders: _parseReminderList(res['reminders'] ?? res['data'], uid),
+        );
       }
-      return [];
+      return ReminderFetchResult(
+        success: false,
+        unauthorized: res['unauthorized'] == true,
+        message: res['message']?.toString(),
+      );
     }
+
+    String? lastErrorMessage;
     try {
       final response = await ApiClient.apiService.getReminders(
         'getReminders',
@@ -401,15 +443,21 @@ class PrefService {
       final data = _parseResponseData(response);
       debugPrint('DEBUG: getReminders response = ${sanitizeForLog(data)}');
       if (data['success'] == true) {
-        final list = data['reminders'] ?? data['data'];
-        if (list is List) {
-          return list
-              .map((e) => Reminder.fromJson(Map<String, dynamic>.from(e as Map)))
-              .where((r) => r.userId == uid)
-              .toList();
-        }
+        return ReminderFetchResult(
+          success: true,
+          reminders: _parseReminderList(data['reminders'] ?? data['data'], uid),
+        );
       }
+      if (data['unauthorized'] == true) {
+        return ReminderFetchResult(
+          success: false,
+          unauthorized: true,
+          message: data['message']?.toString(),
+        );
+      }
+      lastErrorMessage = data['message']?.toString();
     } catch (e) {
+      lastErrorMessage = e.toString();
       debugPrint('DEBUG: getReminders error response = $e');
     }
 
@@ -421,19 +469,23 @@ class PrefService {
       });
       debugPrint('DEBUG: getReminders fallback response = ${sanitizeForLog(postData)}');
       if (postData['success'] == true) {
-        final list = postData['reminders'] ?? postData['data'];
-        if (list is List) {
-          return list
-              .map((e) => Reminder.fromJson(Map<String, dynamic>.from(e as Map)))
-              .where((r) => r.userId == uid)
-              .toList();
-        }
+        return ReminderFetchResult(
+          success: true,
+          reminders: _parseReminderList(postData['reminders'] ?? postData['data'], uid),
+        );
       }
+      return ReminderFetchResult(
+        success: false,
+        unauthorized: postData['unauthorized'] == true,
+        message: postData['message']?.toString() ?? lastErrorMessage,
+      );
     } catch (e) {
       debugPrint('DEBUG: getReminders fallback error = $e');
+      return ReminderFetchResult(
+        success: false,
+        message: lastErrorMessage ?? e.toString(),
+      );
     }
-
-    return [];
   }
 
   /// Update an existing reminder in Google Sheets via Retrofit / ApiClient
@@ -485,7 +537,7 @@ class PrefService {
       final response = await ApiClient.apiService.updateReminder(payload);
       final responseMap = _parseResponseData(response);
       debugPrint('DEBUG: updateReminder response = ${sanitizeForLog(responseMap)}');
-      if (responseMap['success'] == true) {
+      if (responseMap['success'] == true || responseMap['unauthorized'] == true) {
         return responseMap;
       }
     } catch (e) {
@@ -528,7 +580,7 @@ class PrefService {
       final response = await ApiClient.apiService.deleteReminder(payload);
       final responseMap = _parseResponseData(response);
       debugPrint('DEBUG: deleteReminder response = ${sanitizeForLog(responseMap)}');
-      if (responseMap['success'] == true) {
+      if (responseMap['success'] == true || responseMap['unauthorized'] == true) {
         return responseMap;
       }
     } catch (e) {
@@ -762,6 +814,7 @@ class PrefService {
     } else {
       await SharedPrefUtil.remove(_keyProfileImagePath);
     }
+    notifyProfileChanged();
   }
 
   // Get User ID from logged-in session (returns null if not logged in)
@@ -818,20 +871,22 @@ class PrefService {
   }
 
   // Clear Session (Logout)
-  static Future<void> logout() async {
-    try {
-      await syncPendingCompletions(timeout: const Duration(seconds: 5));
-    } catch (e) {
-      debugPrint('DEBUG: [Logout] Sync before logout failed: $e');
-    }
-    final token = await getSessionToken();
-    if (token != null && token.isNotEmpty) {
+  static Future<void> logout({bool revokeRemote = true}) async {
+    if (revokeRemote) {
       try {
-        await _postToAppsScript({
-          'action': 'logout',
-          'token': token,
-        }).timeout(const Duration(seconds: 2));
-      } catch (_) {}
+        await syncPendingCompletions(timeout: const Duration(seconds: 5));
+      } catch (e) {
+        debugPrint('DEBUG: [Logout] Sync before logout failed: $e');
+      }
+      final token = await getSessionToken();
+      if (token != null && token.isNotEmpty) {
+        try {
+          await _postToAppsScript({
+            'action': 'logout',
+            'token': token,
+          }).timeout(const Duration(seconds: 2));
+        } catch (_) {}
+      }
     }
     await NotificationService.cancelAll();
     await OneSignalService.logout();
@@ -843,6 +898,7 @@ class PrefService {
     await SharedPrefUtil.remove(_keyUserEmail);
     await SharedPrefUtil.remove(_keyUserId);
     await SharedPrefUtil.remove(_keyProfileImagePath);
+    notifyProfileChanged();
   }
 
   // ===========================================================================
@@ -898,6 +954,7 @@ class PrefService {
         }
       }
     }
+    notifyProfileChanged();
   }
 
   /// Update user profile details (Name & optional Profile Image, keeping email unchanged)
@@ -961,6 +1018,7 @@ class PrefService {
       });
     } catch (_) {}
 
+    notifyProfileChanged();
     return true;
   }
 

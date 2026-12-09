@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../services/pref_service.dart';
 import '../theme/app_theme.dart';
+import '../widgets/user_avatar.dart';
 import 'change_password.dart';
 import 'edit_profile.dart';
 import 'login.dart';
@@ -22,6 +23,17 @@ class _ProfileScreenState extends State<ProfileScreen> {
   @override
   void initState() {
     super.initState();
+    PrefService.profileRevision.addListener(_onProfileChanged);
+    _loadUserData();
+  }
+
+  @override
+  void dispose() {
+    PrefService.profileRevision.removeListener(_onProfileChanged);
+    super.dispose();
+  }
+
+  void _onProfileChanged() {
     _loadUserData();
   }
 
@@ -286,16 +298,14 @@ class _ProfileScreenState extends State<ProfileScreen> {
               shape: BoxShape.circle,
               border: Border.all(color: colors.primarySoft, width: 2),
             ),
-            child: CircleAvatar(
-              radius: 46,
+            child: UserAvatar(
+              size: 92,
+              fallbackText: _userInitials,
               backgroundColor: colors.primarySoft,
-              child: Text(
-                _userInitials,
-                style: TextStyle(
-                  fontSize: 32,
-                  fontWeight: FontWeight.bold,
-                  color: colors.primary,
-                ),
+              textStyle: TextStyle(
+                fontSize: 32,
+                fontWeight: FontWeight.bold,
+                color: colors.primary,
               ),
             ),
           ),

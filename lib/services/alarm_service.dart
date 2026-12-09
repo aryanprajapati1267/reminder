@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 import 'package:alarm/alarm.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../Screens/alarm_ring_screen.dart';
 import '../Screens/home.dart';
@@ -26,6 +28,15 @@ class AlarmService {
   static bool isRingScreenShowing = false;
   static int? activeRingAlarmId;
 
+  static const MethodChannel _nativeAlarmChannel =
+      MethodChannel('com.example.reminder/native_alarm');
+
+  @visibleForTesting
+  static bool? debugForceNativeAndroid;
+
+  static bool get _useNativeAndroid =>
+      !isMockMode && (debugForceNativeAndroid ?? (!kIsWeb && Platform.isAndroid));
+
   /// Enables mock mode for unit tests without native Alarm channels
   static void enableMockMode() {
     isMockMode = true;
@@ -38,6 +49,7 @@ class AlarmService {
     _activeAlarmReminderMap.clear();
     isRingScreenShowing = false;
     activeRingAlarmId = null;
+    debugForceNativeAndroid = null;
   }
 
   /// Resets mock mode
@@ -52,6 +64,7 @@ class AlarmService {
     _activeAlarmReminderMap.clear();
     isRingScreenShowing = false;
     activeRingAlarmId = null;
+    debugForceNativeAndroid = null;
   }
 
   static const String _keyAlarmMetaPrefix = 'alarm_meta_';
@@ -91,23 +104,28 @@ class AlarmService {
     _initCompleter = completer;
 
     try {
-      if (!isMockMode) {
+      if (_useNativeAndroid) {
+        _nativeAlarmChannel.setMethodCallHandler(_handleNativeAlarmCall);
+        await _cleanupLegacyPluginAlarms();
+      } else if (!isMockMode) {
         await Alarm.init();
       }
       _isInitialized = true;
       debugPrint('[AlarmService] Initialized successfully');
 
-      // Listen to alarm ring stream
-      _ringSubscription?.cancel();
-      _ringSubscription = Alarm.ringStream.stream.listen((alarmSettings) async {
-        await _onAlarmRinging(alarmSettings);
-      });
+      if (!_useNativeAndroid) {
+        // Listen to alarm ring stream (iOS / macOS / mock)
+        _ringSubscription?.cancel();
+        _ringSubscription = Alarm.ringStream.stream.listen((alarmSettings) async {
+          await _onAlarmRinging(alarmSettings);
+        });
 
-      // Listen to external stop / auto-stop events from native AlarmService (e.g. notification Stop action)
-      _updateSubscription?.cancel();
-      _updateSubscription = Alarm.updateStream.stream.listen((alarmId) {
-        unawaited(_onAlarmUpdated(alarmId));
-      });
+        // Listen to external stop / auto-stop events from native AlarmService (e.g. notification Stop action)
+        _updateSubscription?.cancel();
+        _updateSubscription = Alarm.updateStream.stream.listen((alarmId) {
+          unawaited(_onAlarmUpdated(alarmId));
+        });
+      }
 
       // Check if any alarm is currently ringing on launch
       await checkActiveAlarms();
@@ -123,9 +141,183 @@ class AlarmService {
     }
   }
 
+  static Future<void> _cleanupLegacyPluginAlarms() async {
+    try {
+      await Alarm.init();
+      final legacyAlarms = await Alarm.getAlarms();
+      if (legacyAlarms.isNotEmpty) {
+        await Alarm.stopAll();
+        debugPrint(
+          '[AlarmService] Cleaned up ${legacyAlarms.length} legacy alarm plugin entries',
+        );
+      }
+    } catch (e) {
+      debugPrint('DEBUG: [AlarmService] Legacy cleanup skipped: $e');
+    }
+  }
+
+  static AlarmSettings _alarmSettingsFromNativeMap(Map<String, dynamic> map) {
+    final id = (map['id'] as num?)?.toInt() ?? 0;
+    final millis = (map['triggerAtMillis'] as num?)?.toInt() ??
+        DateTime.now().millisecondsSinceEpoch;
+    final title = (map['title']?.toString().trim().isNotEmpty == true)
+        ? map['title'].toString().trim()
+        : 'Reminder';
+    final body = map['body']?.toString() ?? 'Scheduled reminder alert';
+    final vibrate = map['vibrate'] as bool? ?? true;
+    final loopAudio = map['loopAudio'] as bool? ?? true;
+    final soundEnabled = map['soundEnabled'] as bool? ?? true;
+    final volume = soundEnabled
+        ? ((map['volume'] as num?)?.toDouble() ?? 1.0)
+        : 0.0;
+    final assetPath =
+        map['assetAudioPath']?.toString() ?? 'assets/audio/medicine_alarm.wav';
+
+    return AlarmSettings(
+      id: id,
+      dateTime: DateTime.fromMillisecondsSinceEpoch(millis),
+      assetAudioPath: assetPath,
+      loopAudio: loopAudio,
+      vibrate: vibrate,
+      volume: volume,
+      fadeDuration: 0.0,
+      warningNotificationOnKill: false,
+      androidFullScreenIntent: true,
+      notificationSettings: NotificationSettings(
+        title: title,
+        body: body,
+        stopButton: 'Stop',
+      ),
+    );
+  }
+
+  static Future<void> _dismissRingScreenIfOpen(int stoppedId) async {
+    if (stoppedId != -1 &&
+        isRingScreenShowing &&
+        activeRingAlarmId == stoppedId) {
+      isRingScreenShowing = false;
+      activeRingAlarmId = null;
+      final nav = navigatorKey.currentState;
+      if (nav != null && nav.canPop()) {
+        nav.pop();
+      }
+      await TtsService.stop();
+    }
+  }
+
+  static Future<dynamic> _handleNativeAlarmCall(MethodCall call) async {
+    switch (call.method) {
+      case 'onAlarmRang':
+        final args = call.arguments;
+        if (args is Map) {
+          final map = Map<String, dynamic>.from(args);
+          final id = (map['id'] as num?)?.toInt() ?? 0;
+          final remId = map['reminderId']?.toString() ?? '';
+          if (id != 0 && remId.isNotEmpty) {
+            _activeAlarmReminderMap[id] = remId;
+            await saveAlarmMetadata(id, {
+              'reminderId': remId,
+              'title': map['title']?.toString() ?? 'Reminder',
+              'description': map['body']?.toString() ?? '',
+              'category': map['category']?.toString() ?? 'Personal',
+              'repeat': map['repeat']?.toString() ?? 'None',
+              'isSnooze': map['isSnooze'] as bool? ?? false,
+              if ((map['occurrence']?.toString() ?? '').isNotEmpty)
+                'occurrence': map['occurrence'].toString(),
+            });
+          }
+          await _onAlarmRinging(_alarmSettingsFromNativeMap(map));
+        }
+        return true;
+
+      case 'onAlarmStopped':
+        final args = call.arguments;
+        if (args is Map) {
+          final map = Map<String, dynamic>.from(args);
+          final stoppedId = (map['alarmId'] as num?)?.toInt() ?? -1;
+          String remId = map['reminderId']?.toString() ?? '';
+          if (remId.isEmpty && stoppedId != -1) {
+            remId = _activeAlarmReminderMap[stoppedId] ?? '';
+            if (remId.isEmpty) {
+              final meta = await getAlarmMetadata(stoppedId);
+              remId = meta['reminderId']?.toString() ?? '';
+            }
+          }
+          await _dismissRingScreenIfOpen(stoppedId);
+          if (stoppedId != -1) {
+            await clearAlarmMetadata(stoppedId);
+          }
+          if (remId.isNotEmpty) {
+            unawaited(NotificationService.rescheduleReminderById(remId));
+          }
+        }
+        return true;
+
+      case 'onAlarmSnoozed':
+        final args = call.arguments;
+        if (args is Map) {
+          final map = Map<String, dynamic>.from(args);
+          final stoppedId = (map['stoppedAlarmId'] as num?)?.toInt() ?? -1;
+          final snoozeId = (map['id'] as num?)?.toInt() ?? 0;
+          final remId = map['reminderId']?.toString() ?? '';
+          if (snoozeId != 0) {
+            if (remId.isNotEmpty) {
+              _activeAlarmReminderMap[snoozeId] = remId;
+            }
+            await saveAlarmMetadata(snoozeId, {
+              'reminderId': remId,
+              'title': (map['title']?.toString() ?? 'Reminder')
+                  .replaceFirst(RegExp(r'^(?:\[Snoozed \d+ min\]\s*)+'), '')
+                  .trim(),
+              'description': map['body']?.toString() ?? '',
+              'category': map['category']?.toString() ?? 'Personal',
+              'isSnooze': true,
+              if ((map['occurrence']?.toString() ?? '').isNotEmpty)
+                'occurrence': map['occurrence'].toString(),
+            });
+          }
+          await _dismissRingScreenIfOpen(stoppedId);
+          if (remId.isNotEmpty) {
+            unawaited(NotificationService.rescheduleReminderById(remId));
+          }
+        }
+        return true;
+    }
+    return null;
+  }
+
+  /// Checks whether Android 14+ full-screen lock-screen alarm alerts are permitted.
+  static Future<bool> canUseFullScreenIntent() async {
+    if (!_useNativeAndroid) return true;
+    try {
+      final allowed = await _nativeAlarmChannel.invokeMethod<bool>('canUseFullScreenIntent');
+      return allowed ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  /// Opens the system settings screen for full-screen lock-screen alerts on Android 14+.
+  static Future<void> openFullScreenIntentSettings() async {
+    if (!_useNativeAndroid) return;
+    try {
+      await _nativeAlarmChannel.invokeMethod('openFullScreenIntentSettings');
+    } catch (_) {}
+  }
+
   /// Checks if any alarm is currently ringing or scheduled
   static Future<void> checkActiveAlarms() async {
     try {
+      if (_useNativeAndroid) {
+        final ringingMap =
+            await _nativeAlarmChannel.invokeMapMethod<String, dynamic>('getRingingAlarm');
+        if (ringingMap != null && ringingMap.isNotEmpty) {
+          final settings = _alarmSettingsFromNativeMap(ringingMap);
+          debugPrint('[AlarmService] Found actively ringing native alarm on launch: ${settings.id}');
+          await _onAlarmRinging(settings);
+          return;
+        }
+      }
       final alarms = await getAlarms();
       debugPrint('[AlarmService] Currently registered alarms: ${alarms.length}');
       for (final a in alarms) {
@@ -524,6 +716,7 @@ class AlarmService {
         alarmsBeforeSet.map((a) => _minuteKey(a.dateTime)).toSet();
 
     final vibrationEnabled = await PrefService.getVibrationEnabled();
+    final soundEnabled = await PrefService.getSoundEnabled();
     final rawTitle = reminder.fullTitle.isNotEmpty ? reminder.fullTitle : reminder.title;
     final title = rawTitle.trim().isNotEmpty ? rawTitle.trim() : 'Reminder';
     final desc = reminder.description.isNotEmpty
@@ -533,6 +726,7 @@ class AlarmService {
             : 'Scheduled reminder alert');
 
     final category = reminder.category.isNotEmpty ? reminder.category : 'Personal';
+    final snoozeId = alarmId(id, 99);
 
     int nextSlot = 0;
     for (int i = 0; i < occurrences.length; i++) {
@@ -569,13 +763,14 @@ class AlarmService {
       }
       occupiedMinutes.add(_minuteKey(alarmDateTime));
 
+      final double alarmVolume = soundEnabled ? 1.0 : 0.0;
       final settings = AlarmSettings(
         id: aId,
         dateTime: alarmDateTime,
         assetAudioPath: 'assets/audio/medicine_alarm.wav',
         loopAudio: true,
         vibrate: vibrationEnabled,
-        volume: 1.0,
+        volume: alarmVolume,
         fadeDuration: 0.0,
         warningNotificationOnKill: false,
         androidFullScreenIntent: true,
@@ -593,6 +788,29 @@ class AlarmService {
           mockScheduledAlarms.removeWhere((a) => a.id == aId);
           mockScheduledAlarms.add(settings);
           setSucceeded = true;
+        } else if (_useNativeAndroid) {
+          setSucceeded = await _nativeAlarmChannel.invokeMethod<bool>(
+                'scheduleAlarm',
+                {
+                  'id': aId,
+                  'triggerAtMillis': alarmDateTime.millisecondsSinceEpoch,
+                  'title': title,
+                  'body': desc,
+                  'category': category,
+                  'reminderId': id,
+                  'occurrence': occ.toIso8601String(),
+                  'repeat': reminder.repeat,
+                  'assetAudioPath': 'assets/audio/medicine_alarm.wav',
+                  'soundEnabled': soundEnabled,
+                  'vibrate': vibrationEnabled,
+                  'loopAudio': true,
+                  'volume': alarmVolume,
+                  'isSnooze': false,
+                  'snoozeAlarmId': snoozeId,
+                },
+              ) ??
+              false;
+          _markInternalOp(aId);
         } else if (_isInitialized) {
           setSucceeded = await Alarm.set(alarmSettings: settings);
           _markInternalOp(aId);
@@ -647,6 +865,9 @@ class AlarmService {
         if (isMockMode) {
           mockScheduledAlarms.removeWhere((item) => item.id == a.id);
           mockCancelledAlarmIds.add(a.id);
+        } else if (_useNativeAndroid) {
+          await _nativeAlarmChannel.invokeMethod('stopAlarm', {'alarmId': a.id});
+          _markInternalOp(a.id);
         } else if (_isInitialized) {
           await Alarm.stop(a.id);
           _markInternalOp(a.id);
@@ -681,7 +902,11 @@ class AlarmService {
             final ringing = await isRinging(a.id);
             if (!ringing) {
               _markInternalOp(a.id);
-              await Alarm.stop(a.id);
+              if (_useNativeAndroid) {
+                await _nativeAlarmChannel.invokeMethod('stopAlarm', {'alarmId': a.id});
+              } else {
+                await Alarm.stop(a.id);
+              }
               _markInternalOp(a.id);
             }
           }
@@ -727,7 +952,11 @@ class AlarmService {
         for (final a in alarms) {
           if (a.id >= minId && a.id <= maxId) {
             _markInternalOp(a.id);
-            await Alarm.stop(a.id);
+            if (_useNativeAndroid) {
+              await _nativeAlarmChannel.invokeMethod('stopAlarm', {'alarmId': a.id});
+            } else {
+              await Alarm.stop(a.id);
+            }
             _markInternalOp(a.id);
           }
         }
@@ -802,6 +1031,13 @@ class AlarmService {
         mockRingingAlarmIds.clear();
         mockCancelledAlarmIds.addAll(mockScheduledAlarms.map((a) => a.id));
         mockScheduledAlarms.clear();
+      } else if (_useNativeAndroid) {
+        final alarms = await getAlarms();
+        for (final a in alarms) {
+          _markInternalOp(a.id);
+        }
+        await _nativeAlarmChannel.invokeMethod('stopAll');
+        await _cleanupLegacyPluginAlarms();
       } else if (_isInitialized) {
         final alarms = await getAlarms();
         for (final a in alarms) {
@@ -816,6 +1052,70 @@ class AlarmService {
       }
     } catch (e) {
       debugPrint('DEBUG: [AlarmService] Error in cancelAll: $e');
+    }
+  }
+
+  /// Cancels any scheduled/leftover alarms whose reminderId is not in [validActiveReminderIds].
+  /// Never stops an alarm that is currently actively ringing.
+  static Future<void> pruneOrphanedAlarms(Set<String> validActiveReminderIds) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final keys = prefs.getKeys().where((k) => k.startsWith(_keyAlarmMetaPrefix)).toList();
+      final alarms = await getAlarms();
+      final scheduledIds = alarms.map((a) => a.id).toSet();
+
+      final orphanReminderIds = <String>{};
+      for (final k in keys) {
+        final idStr = k.substring(_keyAlarmMetaPrefix.length);
+        final aId = int.tryParse(idStr);
+        final raw = prefs.getString(k);
+        if (raw == null || raw.isEmpty) continue;
+        try {
+          final meta = jsonDecode(raw) as Map<String, dynamic>;
+          final remId = meta['reminderId']?.toString() ?? '';
+          if (remId.isNotEmpty && !validActiveReminderIds.contains(remId)) {
+            orphanReminderIds.add(remId);
+          } else if (aId != null && !scheduledIds.contains(aId)) {
+            if (!await isRinging(aId)) {
+              await prefs.remove(k);
+            }
+          }
+        } catch (_) {}
+      }
+
+      if (orphanReminderIds.isNotEmpty) {
+        debugPrint(
+          '[AlarmService] Pruning ${orphanReminderIds.length} orphaned reminder alarm groups',
+        );
+      }
+
+      for (final orphanId in orphanReminderIds) {
+        final minId = alarmId(orphanId, 0);
+        final maxId = alarmId(orphanId, 99);
+        for (final a in alarms) {
+          if (a.id >= minId && a.id <= maxId && !await isRinging(a.id)) {
+            _markInternalOp(a.id);
+            if (isMockMode) {
+              mockScheduledAlarms.removeWhere((item) => item.id == a.id);
+              mockCancelledAlarmIds.add(a.id);
+            } else if (_useNativeAndroid) {
+              await _nativeAlarmChannel.invokeMethod('stopAlarm', {'alarmId': a.id});
+            } else if (_isInitialized) {
+              await Alarm.stop(a.id);
+            }
+            await clearAlarmMetadata(a.id);
+          }
+        }
+        // Clear orphaned metadata keys in that reminder's range
+        for (final k in keys) {
+          final aId = int.tryParse(k.substring(_keyAlarmMetaPrefix.length));
+          if (aId != null && aId >= minId && aId <= maxId && !await isRinging(aId)) {
+            await prefs.remove(k);
+          }
+        }
+      }
+    } catch (e) {
+      debugPrint('DEBUG: [AlarmService] Error pruning orphaned alarms: $e');
     }
   }
 
@@ -837,6 +1137,9 @@ class AlarmService {
         mockRingingAlarmIds.remove(alarmId);
         mockScheduledAlarms.removeWhere((a) => a.id == alarmId);
         mockCancelledAlarmIds.add(alarmId);
+      } else if (_useNativeAndroid) {
+        await _nativeAlarmChannel.invokeMethod('stopAlarm', {'alarmId': alarmId});
+        _markInternalOp(alarmId);
       } else if (_isInitialized) {
         await Alarm.stop(alarmId);
         _markInternalOp(alarmId);
@@ -899,6 +1202,7 @@ class AlarmService {
       }
 
       final vibrationEnabled = await PrefService.getVibrationEnabled();
+      final soundEnabled = await PrefService.getSoundEnabled();
       final existingAlarms = await getAlarms();
       final Set<String> occupiedMinutes = existingAlarms
           .where((a) => a.id != alarmIdParam && a.id != snoozeAlarmId)
@@ -938,13 +1242,14 @@ class AlarmService {
           ? category
           : (originalMeta['category']?.toString() ?? 'Medicine');
 
+      final double alarmVolume = soundEnabled ? 1.0 : 0.0;
       final settings = AlarmSettings(
         id: snoozeAlarmId,
         dateTime: snoozeTime,
         assetAudioPath: 'assets/audio/medicine_alarm.wav',
         loopAudio: true,
         vibrate: vibrationEnabled,
-        volume: 1.0,
+        volume: alarmVolume,
         fadeDuration: 0.0,
         warningNotificationOnKill: false,
         androidFullScreenIntent: true,
@@ -962,6 +1267,30 @@ class AlarmService {
           mockScheduledAlarms.removeWhere((a) => a.id == snoozeAlarmId);
           mockScheduledAlarms.add(settings);
           setSucceeded = true;
+        } else if (_useNativeAndroid) {
+          setSucceeded = await _nativeAlarmChannel.invokeMethod<bool>(
+                'scheduleAlarm',
+                {
+                  'id': snoozeAlarmId,
+                  'triggerAtMillis': snoozeTime.millisecondsSinceEpoch,
+                  'title': '[Snoozed $minutes min] $titleToUse',
+                  'body': descToUse,
+                  'category': catToUse,
+                  'reminderId': realReminderId,
+                  if (originalOccurrenceStr != null && originalOccurrenceStr.isNotEmpty)
+                    'occurrence': originalOccurrenceStr,
+                  'repeat': 'None',
+                  'assetAudioPath': 'assets/audio/medicine_alarm.wav',
+                  'soundEnabled': soundEnabled,
+                  'vibrate': vibrationEnabled,
+                  'loopAudio': true,
+                  'volume': alarmVolume,
+                  'isSnooze': true,
+                  'snoozeAlarmId': snoozeAlarmId,
+                },
+              ) ??
+              false;
+          _markInternalOp(snoozeAlarmId);
         } else if (_isInitialized) {
           setSucceeded = await Alarm.set(alarmSettings: settings);
           _markInternalOp(snoozeAlarmId);
@@ -1005,6 +1334,14 @@ class AlarmService {
     if (isMockMode) {
       return mockRingingAlarmIds.contains(alarmId);
     }
+    if (_useNativeAndroid) {
+      try {
+        return await _nativeAlarmChannel.invokeMethod<bool>('isRinging', {'alarmId': alarmId}) ??
+            false;
+      } catch (_) {
+        return false;
+      }
+    }
     if (!_isInitialized) {
       return false;
     }
@@ -1019,6 +1356,18 @@ class AlarmService {
   static Future<List<AlarmSettings>> getAlarms() async {
     if (isMockMode) {
       return List.unmodifiable(mockScheduledAlarms);
+    }
+    if (_useNativeAndroid) {
+      try {
+        final rawList = await _nativeAlarmChannel.invokeListMethod<dynamic>('getAlarms');
+        if (rawList == null) return [];
+        return rawList
+            .whereType<Map>()
+            .map((m) => _alarmSettingsFromNativeMap(Map<String, dynamic>.from(m)))
+            .toList();
+      } catch (_) {
+        return [];
+      }
     }
     if (!_isInitialized) {
       return [];

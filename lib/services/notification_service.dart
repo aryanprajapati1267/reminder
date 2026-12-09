@@ -767,7 +767,7 @@ class NotificationService {
     bool soundEnabled = true;
     bool vibrationEnabled = true;
     bool alarmModeEnabled = true;
-    String timingPref = '10 minutes before';
+    String timingPref = 'At time of event';
     try {
       enabled = await PrefService.getNotificationsEnabled();
       soundEnabled = await PrefService.getSoundEnabled();
@@ -795,7 +795,7 @@ class NotificationService {
     }
 
     // Check runtime permissions and exact alarm capability before scheduling
-    AndroidScheduleMode scheduleMode = AndroidScheduleMode.exactAllowWhileIdle;
+    AndroidScheduleMode scheduleMode = AndroidScheduleMode.alarmClock;
     if (!kIsWeb && Platform.isAndroid) {
       final androidPlugin = _localNotifications
           .resolvePlatformSpecificImplementation<
@@ -855,6 +855,12 @@ class NotificationService {
         enableVibration: vibrationEnabled,
         vibrationPattern: catConfig.vibrationPattern,
         audioAttributesUsage: catConfig.audioAttributesUsage,
+        visibility: NotificationVisibility.public,
+        category: (catConfig.isMedicine ||
+                alarmModeEnabled ||
+                reminder.priority.toLowerCase() == 'high')
+            ? AndroidNotificationCategory.alarm
+            : AndroidNotificationCategory.reminder,
         additionalFlags: (catConfig.isMedicine || (alarmModeEnabled && reminder.priority.toLowerCase() == 'high'))
             ? Int32List.fromList(<int>[4]) // FLAG_INSISTENT: sound repeats until user responds
             : null,
@@ -1310,16 +1316,22 @@ class NotificationService {
       final pendingIds = await PrefService.getPendingCompletionIds();
 
       List<dynamic> items = [];
+      bool fetchedAuthoritatively = false;
       try {
-        items = await PrefService.getRemindersApi(userId: uid);
+        final fetchResult = await PrefService.fetchRemindersWithStatus(userId: uid);
+        fetchedAuthoritatively = fetchResult.success;
+        if (fetchResult.success) {
+          items = fetchResult.reminders;
+        }
       } catch (e) {
         debugPrint('DEBUG: [NotificationService] Could not fetch reminders from API: $e. Falling back to cache.');
       }
-      if (items.isEmpty) {
+      if (!fetchedAuthoritatively && items.isEmpty) {
         items = await PrefService.getCachedRemindersRaw(uid);
       }
 
       int count = 0;
+      final Set<String> validActiveIds = {};
       for (final item in items) {
         Reminder? reminder;
         bool isCompleted = false;
@@ -1367,11 +1379,16 @@ class NotificationService {
         }
 
         if (reminder != null && !isCompleted && itemId.isNotEmpty) {
+          validActiveIds.add(itemId);
           await scheduleReminder(reminder, pendingIds: pendingIds);
           count++;
         } else if (isCompleted && itemId.isNotEmpty) {
           await cancelReminderNotifications(itemId);
         }
+      }
+
+      if (fetchedAuthoritatively || items.isNotEmpty) {
+        await AlarmService.pruneOrphanedAlarms(validActiveIds);
       }
       if (kDebugMode) {
         debugPrint('[Settings] Rescheduled $count active reminders');
@@ -1426,6 +1443,12 @@ class NotificationService {
         enableVibration: vibrationEnabled,
         vibrationPattern: catConfig.vibrationPattern,
         audioAttributesUsage: catConfig.audioAttributesUsage,
+        visibility: NotificationVisibility.public,
+        category: (catConfig.isMedicine ||
+                alarmModeEnabled ||
+                reminder.priority.toLowerCase() == 'high')
+            ? AndroidNotificationCategory.alarm
+            : AndroidNotificationCategory.reminder,
         additionalFlags: (catConfig.isMedicine || (alarmModeEnabled && reminder.priority.toLowerCase() == 'high'))
             ? Int32List.fromList(<int>[4]) // FLAG_INSISTENT: repeat until dismissed
             : null,
@@ -1581,17 +1604,20 @@ class NotificationService {
       }
     }
 
+    bool fullScreenAllowed = true;
     try {
       final pending = await _localNotifications.pendingNotificationRequests();
       pendingCount = pending.length;
       final alarms = await AlarmService.getAlarms();
       pendingCount += alarms.length;
+      fullScreenAllowed = await AlarmService.canUseFullScreenIntent();
     } catch (_) {}
 
     return {
       'timezone': tzName,
       'canExact': canExact,
       'notificationsEnabled': notifsEnabled,
+      'fullScreenAllowed': fullScreenAllowed,
       'pendingCount': pendingCount,
     };
   }

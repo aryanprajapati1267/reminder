@@ -244,7 +244,7 @@ void main() {
   });
 
   group('5. ForgotPasswordScreen Widget Tests', () {
-    testWidgets('Flow: Email -> OTP & New Password -> Success State', (WidgetTester tester) async {
+    testWidgets('Flow: Email -> OTP Verification Screen -> Change Password -> Success State', (WidgetTester tester) async {
       tester.view.physicalSize = const Size(800, 1200);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(() => tester.view.resetPhysicalSize());
@@ -267,27 +267,33 @@ void main() {
       await tester.pumpAndSettle();
 
       await tester.tap(find.text('Send Reset Link / OTP'));
-      await tester.pump(const Duration(milliseconds: 700));
       await tester.pumpAndSettle();
 
-      // Step 2: Verification code and new password
-      expect(find.text('Verification Code Sent'), findsOneWidget);
-      expect(find.text('Verification Code (OTP)'), findsOneWidget);
+      // Step 2: Dedicated OTP Verification page opens first
+      expect(find.text('Verify Reset Code'), findsOneWidget);
+      expect(find.text('alex.morgan@example.com'), findsOneWidget);
+      await tester.enterText(find.byType(TextField), '123456');
+      await tester.pump();
+      await tester.tap(find.text('Verify OTP'));
+      await tester.pumpAndSettle();
+
+      // Step 3: Change Password page opens after OTP verification (without OTP box)
+      expect(find.text('Change Password'), findsOneWidget);
+      expect(find.text('OTP Verified'), findsOneWidget);
+      expect(find.text('Verification Code (OTP)'), findsNothing);
       expect(find.text('New Password'), findsOneWidget);
       expect(find.text('Confirm Password'), findsOneWidget);
       expect(find.text('Reset Password'), findsOneWidget);
 
-      // Enter OTP & New Password
       final fields = find.byType(TextField);
-      await tester.enterText(fields.at(0), '123456');
+      await tester.enterText(fields.at(0), 'NewStrongPassword123');
       await tester.enterText(fields.at(1), 'NewStrongPassword123');
-      await tester.enterText(fields.at(2), 'NewStrongPassword123');
       await tester.pumpAndSettle();
 
       await tester.tap(find.text('Reset Password'));
       await tester.pumpAndSettle();
 
-      // Step 3: Success state
+      // Step 4: Success state
       expect(find.text('Password Reset Successfully!'), findsOneWidget);
       expect(find.text('Go to Login'), findsOneWidget);
     });

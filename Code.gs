@@ -1,6 +1,6 @@
 /**
  * Google Apps Script - Multi-User Smart Reminder Backend
- * Web App URL: https://script.google.com/macros/s/AKfycbzalNpjBOBpBiCTve99EY7oDF_v_y8Qa0cnddHwfTJqx6vk2MoqIBGy--4d831XUmJHFQ/exec
+ * Web App URL: https://script.google.com/macros/s/AKfycbw9bmLhksTAH7iO1ptSSgOWKpzcqZkMq0ndWRvE5PSIpsQYzaYdXMqqGIVsaeTI8gKv-Q/exec
  * 
  * Google Sheets Structure:
  * - Users sheet:
@@ -1211,12 +1211,16 @@ function handleGetReminders(params) {
 
   var maxCol = sheet.getMaxColumns();
   var lastCol = Math.min(Math.max(sheet.getLastColumn(), 1), Math.min(maxCol, 12));
-  var values = sheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
+  var range = sheet.getRange(2, 1, lastRow - 1, lastCol);
+  var values = range.getValues();
+  var displayValues = (typeof range.getDisplayValues === "function") ? range.getDisplayValues() : null;
+  var tzName = getEffectiveTimeZone(ss);
 
   var reminders = [];
 
   for (var i = 0; i < values.length; i++) {
     var row = values[i];
+    var dispRow = (displayValues && displayValues[i]) ? displayValues[i] : [];
     var rowUserId = (row[1] || "").toString().trim();
 
     // Strictly filter by UserID
@@ -1225,8 +1229,8 @@ function handleGetReminders(params) {
       var title = (row[2] || "").toString();
       var description = (row[3] || "").toString();
       
-      var date = formatCellString(row[4]);
-      var time = formatCellString(row[5]);
+      var date = formatReminderDateCell(row[4], dispRow[4], tzName);
+      var time = formatReminderTimeCell(row[5], dispRow[5], tzName);
       var category = (row[6] || "Personal").toString();
       var priority = (row[7] || "Medium").toString();
       var repeat = (row[8] || "None").toString();
@@ -1352,8 +1356,8 @@ function handleAddReminder(data) {
 
     var title = (data.title || data.Title || data.fullTitle || "New Reminder").toString().trim();
     var description = (data.description || data.Description || data.fullDescription || "").toString().trim();
-    var date = (data.date || data.Date || "").toString().trim();
-    var time = (data.time || data.Time || "").toString().trim();
+    var date = (data.date || data.Date || "").toString().trim().replace(/^'+/, "");
+    var time = (data.time || data.Time || "").toString().trim().replace(/^'+/, "");
     var category = (data.category || data.Category || "Personal").toString().trim();
     var priority = (data.priority || data.Priority || "Medium").toString().trim();
     var repeat = (data.repeat || data.Repeat || "None").toString().trim();
@@ -1371,20 +1375,20 @@ function handleAddReminder(data) {
     var createdAt = (data.createdAt || data.CreatedAt || nowIso).toString();
     var updatedAt = nowIso;
 
-    // Append exactly into columns A through L
+    // Prefix date & time with ' so Google Sheets stores plain text instead of auto-converting to UTC/1899 Date objects
     remindersSheet.appendRow([
-      reminderId,   // A: ReminderID
-      userId,       // B: UserID
-      title,        // C: Title
-      description,  // D: Description
-      date,         // E: Date
-      time,         // F: Time
-      category,     // G: Category
-      priority,     // H: Priority
-      repeat,       // I: Repeat
-      status,       // J: Status
-      createdAt,    // K: CreatedAt
-      updatedAt     // L: UpdatedAt
+      reminderId,               // A: ReminderID
+      userId,                   // B: UserID
+      title,                    // C: Title
+      description,              // D: Description
+      toPlainSheetText(date),   // E: Date
+      toPlainSheetText(time),   // F: Time
+      category,                 // G: Category
+      priority,                 // H: Priority
+      repeat,                   // I: Repeat
+      status,                   // J: Status
+      createdAt,                // K: CreatedAt
+      updatedAt                 // L: UpdatedAt
     ]);
 
     return jsonResponse({
@@ -1505,11 +1509,18 @@ function handleUpdateReminder(data) {
 
     var existingRow = values[matchIndex];
     var sheetRowNum = matchIndex + 2;
+    var rowRange = sheet.getRange(sheetRowNum, 1, 1, lastCol);
+    var displayRow = (typeof rowRange.getDisplayValues === "function") ? rowRange.getDisplayValues()[0] : [];
+    var tzName = getEffectiveTimeZone(ss);
 
     var title = (data.title !== undefined) ? data.title : (data.Title !== undefined ? data.Title : (data.fullTitle !== undefined ? data.fullTitle : existingRow[2]));
     var description = (data.description !== undefined) ? data.description : (data.Description !== undefined ? data.Description : (data.fullDescription !== undefined ? data.fullDescription : existingRow[3]));
-    var date = (data.date !== undefined) ? data.date : (data.Date !== undefined ? data.Date : existingRow[4]);
-    var time = (data.time !== undefined) ? data.time : (data.Time !== undefined ? data.Time : existingRow[5]);
+    var date = (data.date !== undefined)
+      ? data.date
+      : (data.Date !== undefined ? data.Date : formatReminderDateCell(existingRow[4], displayRow[4], tzName));
+    var time = (data.time !== undefined)
+      ? data.time
+      : (data.Time !== undefined ? data.Time : formatReminderTimeCell(existingRow[5], displayRow[5], tzName));
     var category = (data.category !== undefined) ? data.category : (data.Category !== undefined ? data.Category : existingRow[6]);
     var priority = (data.priority !== undefined) ? data.priority : (data.Priority !== undefined ? data.Priority : existingRow[7]);
     var repeat = (data.repeat !== undefined) ? data.repeat : (data.Repeat !== undefined ? data.Repeat : existingRow[8]);
@@ -1525,12 +1536,12 @@ function handleUpdateReminder(data) {
 
     var updatedAt = new Date().toISOString();
 
-    // Update columns C through J (8 columns: C, D, E, F, G, H, I, J)
+    // Update columns C through J (8 columns: C, D, E, F, G, H, I, J) preserving plain-text Date & Time
     sheet.getRange(sheetRowNum, 3, 1, 8).setValues([[
       title,
       description,
-      date,
-      time,
+      toPlainSheetText(date),
+      toPlainSheetText(time),
       category,
       priority,
       repeat,
@@ -1652,6 +1663,55 @@ function formatCellString(val) {
   return val.toString();
 }
 
+/**
+ * Resolves the active spreadsheet timezone, falling back to DEFAULT_TIMEZONE.
+ */
+function getEffectiveTimeZone(ss) {
+  try {
+    var tz = ss && ss.getSpreadsheetTimeZone ? ss.getSpreadsheetTimeZone() : "";
+    if (tz && tz.toString().trim() !== "") return tz.toString().trim();
+  } catch (_) {}
+  return DEFAULT_TIMEZONE;
+}
+
+/**
+ * Prefixes non-empty string with an apostrophe so Google Sheets stores plain text
+ * instead of auto-converting YYYY-MM-DD / h:mm AM to UTC/1899 Date objects.
+ */
+function toPlainSheetText(val) {
+  var s = (val === null || val === undefined) ? "" : val.toString().trim();
+  if (!s) return "";
+  s = s.replace(/^'+/, "");
+  return s ? ("'" + s) : "";
+}
+
+/**
+ * Formats a Reminder Date cell cleanly as yyyy-MM-dd in the sheet timezone (never UTC-shifted).
+ */
+function formatReminderDateCell(rawVal, dispVal, tzName) {
+  if (rawVal instanceof Date && !isNaN(rawVal.getTime())) {
+    return Utilities.formatDate(rawVal, tzName || DEFAULT_TIMEZONE, "yyyy-MM-dd");
+  }
+  var rawStr = (rawVal !== null && rawVal !== undefined) ? rawVal.toString().trim().replace(/^'+/, "") : "";
+  if (rawStr) return rawStr;
+  return (dispVal !== null && dispVal !== undefined) ? dispVal.toString().trim().replace(/^'+/, "") : "";
+}
+
+/**
+ * Formats a Reminder Time cell cleanly using display string first (immune to 1899 LMT offset)
+ * and falling back to sheet-timezone clock formatting.
+ */
+function formatReminderTimeCell(rawVal, dispVal, tzName) {
+  var dStr = (dispVal !== null && dispVal !== undefined) ? dispVal.toString().trim().replace(/^'+/, "") : "";
+  if (dStr !== "") {
+    return dStr;
+  }
+  if (rawVal instanceof Date && !isNaN(rawVal.getTime())) {
+    return Utilities.formatDate(rawVal, tzName || DEFAULT_TIMEZONE, "hh:mm a");
+  }
+  return (rawVal !== null && rawVal !== undefined) ? rawVal.toString().trim().replace(/^'+/, "") : "";
+}
+
 // =============================================================================
 // OTP GENERATION, STORAGE & EMAIL VERIFICATION
 // =============================================================================
@@ -1742,58 +1802,70 @@ function formatEmailTimestamp(dateObj) {
 function buildProjectEmailHtml(opts) {
   var preheader = escapeHtml(opts.preheader || "");
   var pillText = escapeHtml(opts.pillText || "SMART REMINDER");
-  var pillBg = opts.pillBg || "#EDEBFD";
+  var pillBg = opts.pillBg || "#EEF2FF";
   var pillColor = opts.pillColor || "#4F46E5";
-  var accentBarColor = opts.accentBarColor || "#6C63FF";
+  var accentBarColor = opts.accentBarColor || "#4F46E5";
   var title = escapeHtml(opts.title || "Smart Reminder");
   var greetingHtml = opts.greetingHtml || "<p style='margin:0 0 10px 0;color:#0F172A;font-size:15px;font-weight:600;'>Hello,</p>";
   var introHtml = opts.introHtml || "";
   var mainCardHtml = opts.mainCardHtml || "";
+  var closingHtml = opts.closingHtml || (
+    "<p style='margin:18px 0 0 0;color:#475569;font-size:13px;line-height:1.6;'>" +
+      "Best regards,<br/><strong style='color:#0F172A;'>The Smart Reminder Team</strong>" +
+    "</p>"
+  );
   var footerNote = escapeHtml(opts.footerNote || "");
 
   return (
     "<!DOCTYPE html>" +
     "<html lang='en'>" +
-    "<body style='margin:0;padding:0;background-color:#F4F5FB;'>" +
+    "<head>" +
+      "<meta charset='UTF-8' />" +
+      "<meta name='viewport' content='width=device-width, initial-scale=1.0' />" +
+      "<meta http-equiv='X-UA-Compatible' content='IE=edge' />" +
+    "</head>" +
+    "<body style='margin:0;padding:0;background-color:#F5F7FF;-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%;'>" +
     "<div style='display:none;max-height:0;overflow:hidden;opacity:0;color:transparent;font-size:1px;line-height:1px;'>" + preheader + "</div>" +
-    "<table role='presentation' width='100%' cellpadding='0' cellspacing='0' style='background-color:#F4F5FB;padding:28px 12px;font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,Helvetica,Arial,sans-serif;'>" +
+    "<table role='presentation' width='100%' cellpadding='0' cellspacing='0' style='width:100%;background-color:#F5F7FF;padding:28px 12px;font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,Helvetica,Arial,sans-serif;'>" +
       "<tr>" +
         "<td align='center'>" +
-          "<table role='presentation' width='100%' cellpadding='0' cellspacing='0' style='max-width:540px;background-color:#FFFFFF;border:1px solid #E2E8F0;border-radius:20px;overflow:hidden;'>" +
+          "<table role='presentation' width='100%' cellpadding='0' cellspacing='0' style='width:100%;max-width:560px;background-color:#FFFFFF;border:1px solid #E2E8F0;border-radius:18px;overflow:hidden;'>" +
             "<tr>" +
-              "<td style='height:4px;background-color:" + accentBarColor + ";font-size:0;line-height:0;'>&nbsp;</td>" +
-            "</tr>" +
-            "<tr>" +
-              "<td style='background-color:#EDEBFD;padding:24px 28px 20px 28px;text-align:center;border-bottom:1px solid #DDD8FF;'>" +
+              "<td style='background-color:" + accentBarColor + ";background-image:linear-gradient(135deg,#4F46E5 0%,#6C63FF 100%);padding:26px 28px;text-align:center;'>" +
                 "<table role='presentation' cellpadding='0' cellspacing='0' style='margin:0 auto 12px auto;'>" +
                   "<tr>" +
-                    "<td style='width:52px;height:52px;background-color:#DDD8FF;border-radius:16px;text-align:center;vertical-align:middle;border:1px solid #CBC3FF;'>" +
-                      "<span style='display:inline-block;width:28px;height:28px;line-height:28px;background-color:#6C63FF;color:#FFFFFF;border-radius:999px;font-size:15px;font-weight:700;'>&#10003;</span>" +
+                    "<td style='width:48px;height:48px;background-color:#FFFFFF;border-radius:14px;text-align:center;vertical-align:middle;'>" +
+                      "<span style='display:inline-block;width:28px;height:28px;line-height:28px;background-color:#4F46E5;color:#FFFFFF;border-radius:999px;font-size:15px;font-weight:700;'>&#10003;</span>" +
                     "</td>" +
                   "</tr>" +
                 "</table>" +
-                "<div style='font-size:20px;font-weight:700;color:#0F172A;letter-spacing:-0.3px;'>" + escapeHtml(EMAIL_SENDER_NAME) + "</div>" +
-                "<div style='font-size:12px;color:#6B6F8D;margin-top:3px;'>" + escapeHtml(EMAIL_TAGLINE) + "</div>" +
+                "<div style='font-size:21px;font-weight:700;color:#FFFFFF;letter-spacing:-0.3px;'>" + escapeHtml(EMAIL_SENDER_NAME) + "</div>" +
+                "<div style='font-size:12px;color:#E0E7FF;margin-top:4px;letter-spacing:0.2px;'>" + escapeHtml(EMAIL_TAGLINE) + "</div>" +
               "</td>" +
             "</tr>" +
             "<tr>" +
-              "<td style='padding:28px;'>" +
+              "<td style='padding:30px 28px 26px 28px;background-color:#FFFFFF;'>" +
                 "<div style='margin-bottom:14px;'>" +
                   "<span style='display:inline-block;background-color:" + pillBg + ";color:" + pillColor + ";font-size:11px;font-weight:700;letter-spacing:0.8px;padding:5px 12px;border-radius:999px;'>" + pillText + "</span>" +
                 "</div>" +
-                "<h2 style='margin:0 0 12px 0;font-size:21px;line-height:1.3;color:#0F172A;font-weight:700;letter-spacing:-0.2px;'>" + title + "</h2>" +
+                "<h1 style='margin:0 0 12px 0;font-size:22px;line-height:1.3;color:#0F172A;font-weight:700;letter-spacing:-0.2px;'>" + title + "</h1>" +
                 greetingHtml +
                 introHtml +
                 mainCardHtml +
+                closingHtml +
                 "<hr style='border:none;border-top:1px solid #E2E8F0;margin:22px 0 16px 0;' />" +
-                "<p style='margin:0;color:#6B6F8D;font-size:12px;line-height:1.55;'>" + footerNote + "</p>" +
+                "<p style='margin:0;color:#64748B;font-size:12px;line-height:1.6;'>" + footerNote + "</p>" +
               "</td>" +
             "</tr>" +
           "</table>" +
-          "<p style='margin:14px 0 0 0;color:#6B6F8D;font-size:11px;line-height:1.5;text-align:center;'>" +
-            escapeHtml(EMAIL_SENDER_NAME) + " &bull; " + escapeHtml(EMAIL_TAGLINE) + "<br/>" +
-            "Automated account security notification" +
-          "</p>" +
+          "<table role='presentation' width='100%' cellpadding='0' cellspacing='0' style='width:100%;max-width:560px;'>" +
+            "<tr>" +
+              "<td style='padding:16px 12px 0 12px;text-align:center;color:#64748B;font-size:11px;line-height:1.6;'>" +
+                "<strong style='color:#4F46E5;'>" + escapeHtml(EMAIL_SENDER_NAME) + "</strong> &bull; " + escapeHtml(EMAIL_TAGLINE) + "<br/>" +
+                "Please do not share your verification codes with anyone." +
+              "</td>" +
+            "</tr>" +
+          "</table>" +
         "</td>" +
       "</tr>" +
     "</table>" +
@@ -1804,7 +1876,7 @@ function buildProjectEmailHtml(opts) {
 
 /**
  * Sends a Smart Reminder branded OTP verification email to the recipient.
- * Matches the app's Soft Lavender (#DDD8FF / #EDEBFD) & Periwinkle Purple (#6C63FF) theme.
+ * Uses clean white surface with modern blue/purple accents and inline CSS for Gmail.
  * @param {string} email
  * @param {string} otp
  * @param {string} purpose ('signup', 'login', or 'reset')
@@ -1815,70 +1887,90 @@ function sendOtpEmail(email, otp, purpose, recipientName) {
   var expiryMins = OTP_EXPIRATION_MINUTES;
 
   var subject = "Smart Reminder - Verification Code";
-  var pillLabel = "ACCOUNT VERIFICATION";
-  var heading = "Verify your email";
-  var introLine = "Use the 6-digit verification code below to continue in Smart Reminder.";
-  var safetyNote = "If you did not request this verification code, you can safely ignore this email.";
+  var pillLabel = "EMAIL VERIFICATION";
+  var heading = "Verify Your Email Address";
+  var welcomeLine = "Welcome to Smart Reminder.";
+  var introLine = "You requested an email verification for your Smart Reminder account. Enter the verification code below in the app to continue.";
+  var safetyNote = "If you did not request this email verification, you can safely ignore this email.";
 
   if (cleanPurpose === "signup") {
     subject = "Smart Reminder - Verify Your Email";
     pillLabel = "EMAIL VERIFICATION";
-    heading = "Confirm your email address";
-    introLine = "Enter this 6-digit code in the Smart Reminder app to verify your email and finish creating your account.";
-    safetyNote = "If you did not sign up for Smart Reminder, you can safely ignore this email.";
+    heading = "Verify Your Email Address";
+    welcomeLine = "Welcome to Smart Reminder! We are glad to have you with us.";
+    introLine = "You requested an email verification to create your Smart Reminder account. Enter the code below in the app to verify your email address.";
+    safetyNote = "If you did not request an account verification, you can safely ignore this email.";
   } else if (cleanPurpose === "login") {
     subject = "Smart Reminder - Login Verification Code";
     pillLabel = "SIGN-IN VERIFICATION";
-    heading = "Verify your sign-in";
-    introLine = "Enter this 6-digit code in Smart Reminder to confirm your sign-in attempt.";
-    safetyNote = "If you did not try to sign in, ignore this code and update your password right away.";
+    heading = "Verify Your Email Address";
+    welcomeLine = "Welcome back to Smart Reminder.";
+    introLine = "You requested a login verification code for your Smart Reminder account. Enter the code below in the app to confirm it is you.";
+    safetyNote = "If you did not request this login verification, please ignore this email and consider updating your password.";
   } else if (cleanPurpose === "reset" || cleanPurpose === "forgotpassword") {
     subject = "Smart Reminder - Password Reset Verification Code";
     pillLabel = "PASSWORD RESET";
-    heading = "Reset your password";
-    introLine = "We received a request to reset your Smart Reminder password. Enter this 6-digit code in the app to set a new password.";
-    safetyNote = "If you did not request a password reset, you can safely ignore this email — your password will not change.";
+    heading = "Verify Your Email Address";
+    welcomeLine = "Welcome back to Smart Reminder.";
+    introLine = "You requested a password reset for your Smart Reminder account. Enter the verification code below in the app to verify your identity and set a new password.";
+    safetyNote = "If you did not request a password reset, you can safely ignore this email — your password will remain unchanged.";
   }
 
   var cleanName = (recipientName || "").toString().trim();
   var greetingText = cleanName ? ("Hi " + cleanName + ",") : "Hello,";
   var safeGreeting = cleanName ? ("Hi " + escapeHtml(cleanName) + ",") : "Hello,";
   var safeOtp = escapeHtml(otp);
-  var preheader = "Your Smart Reminder verification code is " + safeOtp + " (expires in " + expiryMins + " minutes).";
+  var preheader = "Your Smart Reminder verification code is " + safeOtp + ". It expires in " + expiryMins + " minutes.";
 
   var mainCardHtml =
-    "<div style='background-color:#EDEBFD;border:1.5px solid #DDD8FF;border-radius:16px;padding:20px 16px;text-align:center;margin:0 0 18px 0;'>" +
-      "<div style='font-size:11px;font-weight:700;letter-spacing:0.9px;color:#6B6F8D;text-transform:uppercase;margin-bottom:10px;'>One-Time Passcode</div>" +
-      "<div style='display:inline-block;background-color:#FFFFFF;border:1.5px dashed #6C63FF;border-radius:12px;padding:12px 20px;'>" +
-        "<span style='font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:32px;font-weight:800;letter-spacing:10px;padding-left:10px;color:#4F46E5;font-variant-numeric:tabular-nums;'>" + safeOtp + "</span>" +
-      "</div>" +
-      "<div style='margin-top:12px;'>" +
-        "<span style='display:inline-block;background-color:#FFFFFF;border:1px solid #DDD8FF;color:#475569;font-size:12px;font-weight:600;padding:4px 12px;border-radius:999px;'>Valid for " + expiryMins + " minutes &bull; Keep private</span>" +
-      "</div>" +
-    "</div>" +
-    "<p style='margin:0;color:#475569;font-size:13px;line-height:1.5;'>" +
-      "For your protection, never share or forward this code. Smart Reminder staff will never ask you for it." +
-    "</p>";
+    "<table role='presentation' width='100%' cellpadding='0' cellspacing='0' style='background-color:#EEF2FF;border:1px solid #C7D2FE;border-radius:16px;margin:0 0 18px 0;'>" +
+      "<tr>" +
+        "<td style='padding:22px 16px;text-align:center;'>" +
+          "<div style='font-size:11px;font-weight:700;letter-spacing:1px;color:#4F46E5;text-transform:uppercase;margin-bottom:12px;'>Your Verification Code</div>" +
+          "<div style='display:inline-block;background-color:#FFFFFF;border:2px solid #6C63FF;border-radius:12px;padding:14px 18px;'>" +
+            "<span style='display:inline-block;white-space:nowrap;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,\"Courier New\",monospace;font-size:30px;font-weight:800;letter-spacing:6px;padding-left:6px;color:#312E81;font-variant-numeric:tabular-nums;'>" + safeOtp + "</span>" +
+          "</div>" +
+          "<div style='margin-top:14px;font-size:13px;font-weight:600;color:#4338CA;'>" +
+            "Expires in " + expiryMins + " minutes" +
+          "</div>" +
+        "</td>" +
+      "</tr>" +
+    "</table>" +
+    "<table role='presentation' width='100%' cellpadding='0' cellspacing='0' style='background-color:#F8FAFC;border-left:4px solid #6C63FF;border-radius:8px;margin:0 0 6px 0;'>" +
+      "<tr>" +
+        "<td style='padding:14px 16px;'>" +
+          "<div style='font-size:13px;font-weight:700;color:#0F172A;margin-bottom:4px;'>Security Notice</div>" +
+          "<div style='font-size:13px;color:#475569;line-height:1.55;'>" +
+            "This verification code is valid for <strong>" + expiryMins + " minutes</strong>. Never share this code with anyone — Smart Reminder will never ask for it by email, phone, or message." +
+          "</div>" +
+        "</td>" +
+      "</tr>" +
+    "</table>";
 
   var htmlBody = buildProjectEmailHtml({
     preheader: preheader,
     pillText: pillLabel,
-    pillBg: "#EDEBFD",
+    pillBg: "#EEF2FF",
     pillColor: "#4F46E5",
-    accentBarColor: "#6C63FF",
+    accentBarColor: "#4F46E5",
     title: heading,
-    greetingHtml: "<p style='margin:0 0 8px 0;color:#0F172A;font-size:15px;font-weight:600;'>" + safeGreeting + "</p>",
-    introHtml: "<p style='margin:0 0 20px 0;color:#475569;font-size:14px;line-height:1.6;'>" + escapeHtml(introLine) + "</p>",
+    greetingHtml: "<p style='margin:0 0 8px 0;color:#0F172A;font-size:15px;font-weight:600;'>" + safeGreeting + "</p>" +
+      "<p style='margin:0 0 8px 0;color:#334155;font-size:14px;font-weight:500;'>" + escapeHtml(welcomeLine) + "</p>",
+    introHtml: "<p style='margin:0 0 22px 0;color:#475569;font-size:14px;line-height:1.6;'>" + escapeHtml(introLine) + "</p>",
     mainCardHtml: mainCardHtml,
     footerNote: safetyNote
   });
 
   var body =
     EMAIL_SENDER_NAME + " - " + EMAIL_TAGLINE + "\n\n" +
-    greetingText + "\n\n" +
+    greetingText + "\n" +
+    welcomeLine + "\n\n" +
     introLine + "\n\n" +
-    "Your verification code is: " + otp + "\n" +
-    "This code expires in " + expiryMins + " minutes. Never share this code with anyone.\n\n" +
+    "Your Smart Reminder verification code is: " + otp + "\n" +
+    "This code expires in " + expiryMins + " minutes.\n\n" +
+    "Security Warning: Never share this verification code with anyone.\n\n" +
+    "Best regards,\n" +
+    "The Smart Reminder Team\n\n" +
     safetyNote;
 
   return sendProjectEmail(email, subject, body, htmlBody);

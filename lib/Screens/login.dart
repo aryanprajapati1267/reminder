@@ -7,7 +7,9 @@ import 'home.dart';
 import '../theme/app_theme.dart';
 
 class LoginScreen extends StatefulWidget {
-  const LoginScreen({super.key});
+  final String? sessionNotice;
+
+  const LoginScreen({super.key, this.sessionNotice});
 
   @override
   State<LoginScreen> createState() => _LoginScreenState();
@@ -18,6 +20,19 @@ class _LoginScreenState extends State<LoginScreen> {
   bool _isLoading = false;
   final TextEditingController _emailController = TextEditingController();
   final TextEditingController _passwordController = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    final notice = widget.sessionNotice;
+    if (notice != null && notice.trim().isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _showSnackBar(notice, isError: true);
+        }
+      });
+    }
+  }
 
   @override
   void dispose() {

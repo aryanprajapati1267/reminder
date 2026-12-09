@@ -5,7 +5,7 @@ import 'api_service.dart';
 
 class ApiClient {
   static const String baseUrl =
-      'https://script.google.com/macros/s/AKfycbzalNpjBOBpBiCTve99EY7oDF_v_y8Qa0cnddHwfTJqx6vk2MoqIBGy--4d831XUmJHFQ/exec';
+      'https://script.google.com/macros/s/AKfycbw9bmLhksTAH7iO1ptSSgOWKpzcqZkMq0ndWRvE5PSIpsQYzaYdXMqqGIVsaeTI8gKv-Q/exec';
 
   static Dio? _dio;
   static ApiService? _apiService;

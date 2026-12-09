@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../providers/theme_provider.dart';
+import '../services/alarm_service.dart';
 import '../services/pref_service.dart';
 import '../services/notification_service.dart';
 import '../services/tts_service.dart';
@@ -27,13 +28,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _alarmModeEnabled = true;
   bool _darkModeEnabled = false;
   String _defaultPriority = 'Medium';
-  String _reminderTiming = '10 minutes before';
+  String _reminderTiming = 'At time of event';
   bool _autoDeleteCompleted = false;
   bool _isLoading = true;
 
   String? _debugTz;
   bool? _debugCanExact;
   bool? _debugAreNotifs;
+  bool _debugFullScreenAllowed = true;
   int _debugPendingCount = 0;
 
   @override
@@ -78,6 +80,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           _debugTz = status['timezone'] as String?;
           _debugCanExact = status['canExact'] as bool?;
           _debugAreNotifs = status['notificationsEnabled'] as bool?;
+          _debugFullScreenAllowed = (status['fullScreenAllowed'] as bool?) ?? true;
           _debugPendingCount = (status['pendingCount'] as int?) ?? 0;
         });
       }
@@ -278,8 +281,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _showBatteryOptimizationDialog() async {
     final colors = context.colors;
     bool isIgnored = false;
+    bool fullScreenAllowed = true;
     try {
       isIgnored = await _batteryChannel.invokeMethod<bool>('isBatteryOptimizationIgnored') ?? false;
+    } catch (_) {}
+    try {
+      fullScreenAllowed = await AlarmService.canUseFullScreenIntent();
     } catch (_) {}
 
     if (!mounted) return;
@@ -366,6 +373,51 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           ),
                         ),
                       ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: fullScreenAllowed ? colors.successSoft : colors.dangerSoft,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: fullScreenAllowed ? colors.success : colors.danger,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        fullScreenAllowed ? Icons.screen_lock_portrait_rounded : Icons.warning_rounded,
+                        color: fullScreenAllowed ? colors.success : colors.danger,
+                        size: 20,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          fullScreenAllowed
+                              ? 'Lock-screen full-screen alarm: Allowed'
+                              : 'Lock-screen full-screen alarm: Disabled (Tap Enable below for off-screen ringing UI)',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                            color: fullScreenAllowed ? colors.success : colors.danger,
+                          ),
+                        ),
+                      ),
+                      if (!fullScreenAllowed)
+                        TextButton(
+                          onPressed: () async {
+                            await AlarmService.openFullScreenIntentSettings();
+                            final updatedFs = await AlarmService.canUseFullScreenIntent();
+                            setModalState(() {
+                              fullScreenAllowed = updatedFs;
+                            });
+                            _loadDebugInfo();
+                          },
+                          child: const Text('Enable'),
+                        ),
                     ],
                   ),
                 ),
@@ -1028,6 +1080,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         Text(
                           '$_debugPendingCount',
                           style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: colors.primary),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        Icon(
+                          _debugFullScreenAllowed ? Icons.lock_open_rounded : Icons.warning_rounded,
+                          size: 14,
+                          color: _debugFullScreenAllowed ? colors.success : colors.danger,
+                        ),
+                        const SizedBox(width: 6),
+                        Text('Lock-screen Alarm: ', style: TextStyle(fontSize: 11, color: colors.textSecondary)),
+                        Expanded(
+                          child: GestureDetector(
+                            onTap: _debugFullScreenAllowed
+                                ? null
+                                : () async {
+                                    await AlarmService.openFullScreenIntentSettings();
+                                    _loadDebugInfo();
+                                  },
+                            child: Text(
+                              _debugFullScreenAllowed ? 'Allowed' : 'Disabled (Tap to enable)',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.bold,
+                                color: _debugFullScreenAllowed ? colors.success : colors.danger,
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
                         ),
                       ],
                     ),
